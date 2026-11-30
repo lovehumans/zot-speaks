@@ -79,6 +79,14 @@ and press `p` to **pin the skill to the project**.
 **What is not spoken, skill or no skill.** Before the text reaches the model, the extension takes
 out what a TTS cannot phonemize properly: fenced code blocks are dropped whole, as well as every row of a markdown table, and every inline code span is dropped wherever it sits.
 
+What survives that cut is spoken as words. A small built-in glossary speaks the coding lingo, so
+`stderr` comes out as "standard error", and a good deal of the rest is what the TTS library already
+reads in words for English: `$5` reaches the model as "5 dollars", and `2024-25` reaches it as
+"2024 to 25" when the dash is a plain hyphen or an en dash. Two shapes lose that reading: a dash
+between figures that carry a unit, as in `0.5x–2.0x`, and an em dash, as in `2024—25`. Both reach the
+model with the dash dropped, which is why the voice mode skill asks the agent to write a range in
+words.
+
 **Speed** is a pitch invariant tempo setting that is handed to `ffplay` as ffmpeg's `atempo` filter.
 
 **Repeats are new takes.** Every utterance is synthesized from its own noise seed, so saying the same
@@ -151,7 +159,8 @@ session already running, `/reload-ext` is what picks the swap up: zot re-reads e
 the subprocesses and rebuilds its tool registry, which means it cancels the turn in progress first.
 Releases before v1.7.15 publish the binary alone, and then the recipe says so instead of pretending.
 The `/tts-settings` panel reports the same identity on its last row, so the version you are actually
-running is readable without leaving zot.
+running is readable without leaving zot. When the settings file cannot be read or saved, that row
+carries the fault instead, in red, with the details in `zot ext logs zot-speaks`.
 
 <details>
 <summary>Or update by hand (no `just` needed)</summary>
@@ -183,7 +192,8 @@ A running zot keeps the old binary open; the new one takes effect at the next zo
 The same result, compiled on your machine instead of the Actions runner — the route to take on
 architectures other than x86-64, **the route on macOS**, and whenever you prefer to build what you
 run. On macOS, install the player first: `brew install ffmpeg`; [docs/MACOS.md](docs/MACOS.md)
-lists what to expect there and what still needs a Mac to confirm.
+lists what to expect there and what still needs a Mac to confirm. Build with a recent stable Rust:
+the package is edition 2024, and its dependencies ask for rustc 1.85 at the least.
 
 ```sh
 git clone https://github.com/lovehumans/zot-speaks

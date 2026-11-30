@@ -287,10 +287,10 @@ impl Finished {
 #[cfg(test)]
 mod tests {
     use super::{
-        feed_pause, player_args, player_failure_reason, sample_to_s16, spawn_problem, SinkError,
-        NO_PLAYER_HINT, PLAYER,
+        NO_PLAYER_HINT, PLAYER, SinkError, feed_pause, player_args, player_failure_reason,
+        sample_to_s16, spawn_problem,
     };
-    use crate::settings::{Speed, DEFAULT_SPEED, SPEED_MAX, SPEED_MIN};
+    use crate::settings::{DEFAULT_SPEED, SPEED_MAX, SPEED_MIN, Speed};
     use std::io::ErrorKind;
     use std::time::Duration;
 
@@ -439,8 +439,7 @@ mod tests {
     #[test]
     fn what_a_player_says_decides_and_its_exit_status_does_not() {
         // Verbatim shape of `ffplay` on this box with no usable audio device, exiting 0.
-        let dead_device =
-            "[W] pw.conf | scandir /etc/pipewire/client.conf.d failed: Permission denied\n\
+        let dead_device = "[W] pw.conf | scandir /etc/pipewire/client.conf.d failed: Permission denied\n\
              ALSA lib pcm.c:2722:(snd_pcm_open_noupdate) [error.pcm] Unknown PCM default\n\
              No more combinations to try, audio open failed\n\
              Failed to open file 'fd:' or configure filtergraph";
@@ -449,16 +448,14 @@ mod tests {
             Some("No more combinations to try, audio open failed"),
             "status 0 is not success for this player"
         );
-        let bad_filter =
-            "[AVFilterGraph @ 0x7f30] Error processing filtergraph: Filter not found\n\
+        let bad_filter = "[AVFilterGraph @ 0x7f30] Error processing filtergraph: Filter not found\n\
              Failed to open file 'fd:' or configure filtergraph";
         assert_eq!(
             player_failure_reason(true, bad_filter).as_deref(),
             Some("[AVFilterGraph @ 0x7f30] Error processing filtergraph: Filter not found"),
         );
         // The same noise from a run that played everything: not a failure.
-        let healthy =
-            "[W] pw.conf | scandir /etc/pipewire/client.conf.d failed: Permission denied\n\
+        let healthy = "[W] pw.conf | scandir /etc/pipewire/client.conf.d failed: Permission denied\n\
              ALSA lib pcm.c:2722:(snd_pcm_open_noupdate) [error.pcm] Unknown PCM default";
         assert_eq!(player_failure_reason(true, healthy), None);
         assert_eq!(player_failure_reason(true, ""), None);

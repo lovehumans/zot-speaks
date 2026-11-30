@@ -160,7 +160,7 @@ fn live_settings(current: &Arc<Mutex<Settings>>, voice: &str) -> Settings {
 #[cfg(test)]
 mod tests {
     use super::{
-        coalesce, live_settings, speak_queue, utterance_for, Outcome, Request, Settings, Utterance,
+        Outcome, Request, Settings, Utterance, coalesce, live_settings, speak_queue, utterance_for,
     };
     use std::sync::mpsc::{self, Sender};
     use std::sync::{Arc, Mutex};

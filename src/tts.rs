@@ -17,7 +17,7 @@ use crate::voices::{self, VoiceInfo};
 
 const MODEL_REPO: &str = "gradium/phonon-31m-en";
 
-/// The model revision this artifact loads: `ptts` 0.7.1's own default, and the one `just fetch-model`
+/// The model revision this artifact loads: `ptts` 0.8.0's own default, and the one `just fetch-model`
 /// downloads. The figures published before 1.10.1 were measured against the revision ptts 0.4.0 pinned
 /// (`8c64b55e…`), so the level and timing tables carry the revision they were taken from — see
 /// `docs/Quantization.md`.
@@ -80,17 +80,17 @@ fn unmeasured_revision_note(loaded: &str) -> String {
 
 /// Load the model once and register every locally-cached catalog voice by name.
 ///
-/// The inference pool is sized here, before anything reaches a worker: `ptts` fixes its pool width
-/// at first use, so a size set after the first request is too late (see `apply_ptts_env`).
-pub fn load_synth(catalog: &[VoiceInfo]) -> Result<Synth, String> {
-    apply_ptts_env();
-    let hub = cache::hf_hub();
-    let picked = local_snapshot(&hub).ok_or_else(|| {
+/// The plan carries the cache to resolve from. Its pool width has to be applied before this call:
+/// `ptts` fixes its pool width at first use, so a size set after the first request is too late (see
+/// `LoadPlan::apply_inference_pool`).
+pub fn load_synth(catalog: &[VoiceInfo], plan: &LoadPlan) -> Result<Synth, String> {
+    let hub = plan.hub.as_path();
+    let picked = local_snapshot(hub).ok_or_else(|| {
         format!(
             "Phonon 31m-en snapshot not found under {}; bootstrap once: `just fetch-model` \
              (needs the ptts CLI), or by hand `ptts --voice Miles \"warm up\"` / \
              `huggingface-cli download {MODEL_REPO}`",
-            cache::repo_dir(&hub, MODEL_REPO).display()
+            cache::repo_dir(hub, MODEL_REPO).display()
         )
     })?;
     if !picked.pinned {
@@ -198,6 +198,9 @@ pub fn post_chain(settings: &Settings) -> Vec<ModuleConfig> {
 /// `ZOT_SPEAKS_SEED` pins the noise sequence: set it to a number and the utterances of a run are
 /// reproducible in order. Unset, every utterance is a fresh take and so is every session.
 pub const SEED_ENV: &str = "ZOT_SPEAKS_SEED";
+/// `ZOT_TTS_THREADS` pins the width inference may use. Unset, the rule is one worker per physical
+/// core, and `LoadPlan::from_env` is what measures it (ADR-0016).
+pub const THREADS_ENV: &str = "ZOT_TTS_THREADS";
 
 /// The noise seeds, one per utterance: `base + n`.
 ///
@@ -220,13 +223,13 @@ impl SeedPlan {
     /// reproducibility, and the usual reason it fails is a typo.
     pub fn from_env() -> Self {
         let raw = std::env::var(SEED_ENV).ok();
-        if let Some(raw) = &raw {
-            if parse_seed_base(raw).is_none() {
-                eprintln!(
-                    "zot-speaks: {SEED_ENV}={raw:?} is not a number; speaking from a fresh seed base \
-                     instead (it wants e.g. {SEED_ENV}=42)"
-                );
-            }
+        if let Some(raw) = &raw
+            && parse_seed_base(raw).is_none()
+        {
+            eprintln!(
+                "zot-speaks: {SEED_ENV}={raw:?} is not a number; speaking from a fresh seed base \
+                 instead (it wants e.g. {SEED_ENV}=42)"
+            );
         }
         Self::with_base(
             raw.as_deref()
@@ -269,15 +272,14 @@ fn parse_seed_base(value: &str) -> Option<u64> {
     value.trim().parse::<u64>().ok()
 }
 
-/// Size the inference worker pool, once, before the model load.
+/// What this run reads out of its environment, decided once before the load thread exists: the cache
+/// it looks in, the width inference gets, and the base its noise seeds count from.
 ///
-/// The variable that actually moves this pipeline is `RAYON_NUM_THREADS`: `ptts` computes through
-/// `xn`, whose pool width is read from that variable and then fixed at first use
-/// (`xn-0.2.12/src/utils.rs`, `xn-0.2.12/src/threadpool.rs`). `OMP_NUM_THREADS` — what this
-/// function used to set alone — is not read by that pool at all, so a `ZOT_TTS_THREADS` pin written
-/// into it changed nothing (measured 2026-10-28 and again 2026-10-29: identical timings for
-/// `OMP_NUM_THREADS=8` and `16` in `examples/stream_smoke.rs`). The `ort` variables stay as they
-/// are; nothing in the current dependency tree is `ort`, and they are harmless.
+/// Building the plan is the only place those variables are read, and applying it is the only place
+/// they are written. `main` does both on its own thread and then hands the plan to the thread that
+/// loads and speaks: the width has to be in the environment before the first request, and a
+/// process-wide write from the thread about to run inference is a write another thread may already
+/// be reading.
 ///
 /// Default is one worker per *physical* core. Measured on an 8-core / 16-thread box
 /// (`examples/stream_smoke.rs`, one 8.00 s utterance, 3 reps per point, 2026-10-29; the 2026-10-28
@@ -287,23 +289,52 @@ fn parse_seed_base(value: &str) -> Option<u64> {
 /// `4` TTFB 33-39 ms, total 547-597 ms; `2` TTFB 83-102 ms, total 801-837 ms. A hyperthread adds
 /// dispatch and no throughput to a vectorised gemm, so one worker per logical CPU is the worst
 /// point on an SMT box — 1.8x slower than physical cores here. `ZOT_TTS_THREADS=<n>` pins the
-/// answer for anyone who knows their box better; an unparsable pin falls back to the rule.
-fn apply_ptts_env() {
-    let logical = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    let physical = std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .as_deref()
-        .and_then(physical_cores_from_cpuinfo);
-    let pin = std::env::var("ZOT_TTS_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok());
-    let threads = worker_threads(pin, logical, physical).to_string();
-    std::env::set_var("RAYON_NUM_THREADS", &threads);
-    std::env::set_var("OMP_NUM_THREADS", &threads);
-    std::env::set_var("ORT_DISABLE_THREAD_POOLS", "1");
-    std::env::set_var("ORT_SESSION_INTRA_OP_THREAD_POOL_SIZE", "0");
+/// answer for anyone who knows their box better; an unparsable pin falls back to the rule (ADR-0016).
+pub struct LoadPlan {
+    /// The Hugging Face cache this run reads, in the downloaders' precedence (`cache::hf_hub`).
+    pub hub: PathBuf,
+    /// Workers inference may use, decided before the pool fixes its width (ADR-0016).
+    pub threads: usize,
+    /// One noise seed per utterance, counting from one base (ADR-0015).
+    pub seeds: SeedPlan,
+}
+
+impl LoadPlan {
+    /// Read the environment once. An unparsable pin is not a pin; a seed base that does not parse is
+    /// reported and ignored.
+    pub fn from_env() -> Self {
+        let logical = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let physical = std::fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .as_deref()
+            .and_then(physical_cores_from_cpuinfo);
+        let pin = std::env::var(THREADS_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        Self {
+            hub: cache::hf_hub(),
+            threads: worker_threads(pin, logical, physical),
+            seeds: SeedPlan::from_env(),
+        }
+    }
+
+    /// Put the width where the pool reads it, by asking the crate that owns that pool. `xn` sizes its
+    /// worker pool once, at the first use, from the width `xn::set_num_threads` stored
+    /// (`xn-0.2.15/src/utils.rs:7`, `xn-0.2.15/src/threadpool.rs:153`), and stores `RAYON_NUM_THREADS`
+    /// while it does — the variable `xn` itself falls back to when no such call was ever made
+    /// (`xn-0.2.15/src/utils.rs:17-27`), and what a fork-join fallback runs on
+    /// (`XN_THREADPOOL=0`, `xn-0.2.15/src/threadpool.rs:251-254`).
+    ///
+    /// Four `std::env::set_var` calls used to sit here, in the one `unsafe` block ADR-0051 named, for
+    /// the reason this plan exists at all: `main` applies it on its own thread before the thread that
+    /// loads and speaks is spawned. Asking `xn` leaves the environment write to the crate that owns the
+    /// pool. Two of the four named ONNX Runtime in a dependency tree that has never held it, and
+    /// `OMP_NUM_THREADS` was measured as a pin that moved nothing (ADR-0016), so all four are gone.
+    pub fn apply_inference_pool(&self) {
+        xn::set_num_threads(self.threads);
+    }
 }
 
 /// The thread rule, kept apart from reading the environment so it can be tested outright:
@@ -361,10 +392,15 @@ fn physical_cores_from_cpuinfo(text: &str) -> Option<usize> {
 ///     [`blockquote_body`], ADR-0044),
 ///   * an inline code span is dropped wherever it sits, parenthesized or not: what an agent wants the
 ///     voice to say has to be in words, and a name in backticks is for the eye alone (ADR-0039,
-///     superseding the gloss and flag-hyphen rules ADR-0031 recorded here),
+///     superseding the gloss and flag-hyphen rules ADR-0031 recorded here). A span holding nothing but a
+///     term the glossary knows is the exception, and comes back as its phrase (see
+///     [`speak_or_drop_spans`], the owner's ruling of 2026-11-30 on ADR-0053),
 ///   * a parenthesis pair left holding no words is dropped with the span inside it, so "the formatter
 ///     (`cargo fmt`)" is read as "the formatter" and not as a pause with nothing in it (see
-///     [`drop_wordless_parens`]).
+///     [`drop_wordless_parens`]). A pair holding a glossed span holds words and is kept,
+///   * the last pass over prose hands the model a phrase for a term in the glossary: the word `stderr`
+///     becomes "standard error", `stdout` "standard output" and `stdin` "standard input", which is what a
+///     voice can pronounce (see [`gloss_lingo`], ADR-0053).
 ///
 /// Kept parts are joined with single spaces, and a run of whitespace inside one collapses to a single
 /// space. `ptts` collapses every run of whitespace anyway; that is only what makes the result readable
@@ -374,14 +410,18 @@ fn physical_cores_from_cpuinfo(text: &str) -> Option<usize> {
 /// leading run of one to six `#` followed by a space or nothing is a heading marker, a heading that
 /// already ends in `.`, `!`, `?`, `:` or `;` gets no second stop, only a paired span is dropped so a
 /// line with an odd number of backticks keeps its tail, only a leading run of one or more `>` is a
-/// blockquote marker, a quote block is one run of consecutive quoted lines and is announced once, and
-/// the span rule reaches inside a span only, so a `~~~` fence, a `cmd | grep x` line, a prose `--`, a
+/// blockquote marker, a quote block is one run of consecutive quoted lines and is announced once, the
+/// span rule reaches inside a span only, so a `~~~` fence, a `cmd | grep x` line, a prose `--`, a
 /// prose `a > b`, a line starting with `-->` and a `#` that is not a heading
-/// marker (`#42`) are read as written.
+/// marker (`#42`) are read as written, a glossary term is matched only as a whole word of its own, so
+/// `stderrno`, `stderr-only`, `stderr's` and `ZOT_SPEAKS_STDERR` are read as written too, and a span is
+/// glossed only when its whole content is one term, so `stderr is the noise` and `stderr stdout` stay
+/// silent, as does a term inside a fenced block.
 ///
-/// The order above is the order the rulings land in. The fence split and the parenthesis pass run over
-/// the whole text, because each needs to see across lines; [`spoken_line`] holds the rulings that run
-/// over one line, in the order they are ruled to apply.
+/// The order above is the order the rulings land in. The fence split, the parenthesis pass and the glossary
+/// run over the whole text, because each needs to see across lines; [`spoken_line`] holds the rulings that
+/// run over one line, in the order they are ruled to apply. A span glossed into words is glossed before the
+/// parenthesis pair is judged, which is what keeps the pair.
 pub fn spoken_text(text: &str) -> String {
     let mut kept: Vec<String> = Vec::new();
     for (block, chunk) in text.split("```").enumerate() {
@@ -401,7 +441,10 @@ pub fn spoken_text(text: &str) -> String {
     // The parenthesis pair is judged on the joined text, so a pair opened at one line end and closed on
     // the next is one pair.
     let joined = collapse_words(kept.iter().map(String::as_str));
-    collapse_words([drop_wordless_parens(&joined).as_str()])
+    let words = collapse_words([drop_wordless_parens(&joined).as_str()]);
+    // The glossary is the last pass, over the collapsed words: it speaks for a term only where a term
+    // survives as a word, so it never brings back a span the span rule already dropped.
+    gloss_lingo(&words)
 }
 
 /// One line as a voice reads it: the marker rules, then the word that opens a quote block, then the
@@ -416,7 +459,7 @@ fn spoken_line(line: &str, quote: &mut QuoteRun) -> String {
     // The word goes on after the heading rule, so a heading inside a quote still loses its `#`, and it
     // is judged before the span rule, so a quoted line whose only content is a span still gets the word.
     let line = quote.intro(line);
-    drop_inline_spans(&line)
+    speak_or_drop_spans(&line)
 }
 
 /// Which quote block the line being read belongs to, and whether that block has been announced yet.
@@ -450,22 +493,39 @@ impl QuoteRun {
     }
 }
 
-/// A line with its paired inline code spans gone.
-fn drop_inline_spans(line: &str) -> String {
+/// A line with its paired inline code spans taken out, except for a span holding nothing but a glossary
+/// term, which comes back as the phrase a voice can pronounce (ADR-0039 stands for every span that is not
+/// such a name).
+///
+/// A span whose line already says that phrase is taken out even then, so the house shape of a gloss does
+/// not reach the model twice: the words carry the reading and the exact form stays for the eye. In prose
+/// the alternative to the phrase is the lingo itself, so there the gloss is never skipped.
+///
+/// The backtick rules are per line, so a span on one line never silences another line. A backtick with no
+/// partner on its line is text like any other: it is kept, and only the spans that have both partners are
+/// judged.
+fn speak_or_drop_spans(line: &str) -> String {
     let pieces: Vec<&str> = line.split('`').collect();
     // Odd pieces are inside a span. The last piece of a line holding an odd number of backticks has no
     // opening partner, and a stray backtick must not silence the sentence.
     let unpaired = pieces.len().is_multiple_of(2);
+    let said_already = line.to_lowercase();
     pieces
         .iter()
         .enumerate()
-        .filter(|(piece, _)| {
-            let inside_span = *piece % 2 == 1;
-            let stray = unpaired && *piece + 1 == pieces.len();
-            !(inside_span && !stray)
+        .map(|(piece, content)| {
+            let inside_span = piece % 2 == 1;
+            let stray = unpaired && piece + 1 == pieces.len();
+            if !inside_span || stray {
+                return content.to_string();
+            }
+            // A phrase the line already says is not said a second time by a span.
+            match gloss_word(content.trim()) {
+                Some(phrase) if !said_already.contains(phrase.as_str()) => phrase,
+                _ => String::new(),
+            }
         })
-        .map(|(_, content)| *content)
-        .collect::<Vec<&str>>()
+        .collect::<Vec<String>>()
         .join("")
 }
 
@@ -506,6 +566,42 @@ fn drop_wordless_parens(text: &str) -> String {
         }
     }
     kept.into_iter().collect()
+}
+
+/// Coding lingo a voice cannot pronounce, and the words it can. The list is the owner's to grow, one
+/// line per term, and it is a constant rather than a setting for the reason ADR-0031 decision 5 gives:
+/// a row that can only ever hold this list documents a mode nobody has asked for (ADR-0053).
+const GLOSSARY: &[(&str, &str)] = &[
+    ("stderr", "standard error"),
+    ("stdout", "standard output"),
+    ("stdin", "standard input"),
+];
+
+/// The glossary over prose: `spoken_text` calls it last, on text whose runs of whitespace are already
+/// single spaces, so splitting on one space is the whole tokenization.
+fn gloss_lingo(text: &str) -> String {
+    text.split(' ')
+        .map(|token| gloss_word(token).unwrap_or_else(|| token.to_string()))
+        .collect::<Vec<String>>()
+        .join(" ")
+}
+
+/// One word of prose, or one inline span taken whole. It is glossed when the word inside it — punctuation
+/// stripped off either end, capitals ignored — is the term and nothing else, so `Stderr.` is glossed and
+/// `stderr-only`, `stderrno`, `stderr's` and `ZOT_SPEAKS_STDERR` are not. What was written around the word
+/// goes back on the phrase, because a full stop that closed the term is the breath after it: "goes to
+/// stderr." is handed over as "goes to standard error.", not as a sentence that runs into the next one.
+fn gloss_word(token: &str) -> Option<String> {
+    let not_a_word = |ch: char| !(ch.is_alphanumeric() || ch == '_');
+    let head_len = token.len() - token.trim_start_matches(not_a_word).len();
+    let word = token.trim_matches(not_a_word);
+    GLOSSARY
+        .iter()
+        .find(|(term, _)| word.eq_ignore_ascii_case(term))
+        .map(|(_, phrase)| {
+            let rest = &token[head_len + word.len()..];
+            format!("{}{phrase}{}", &token[..head_len], rest)
+        })
 }
 
 /// The words of a blockquote line, marker gone; any other line exactly as it was written.
@@ -827,8 +923,8 @@ mod tests {
         }
     }
 
-    /// The worker pool is a measured knob (see `apply_ptts_env`), so the rule is spelled out here
-    /// instead of being left to whatever the box happens to report.
+    /// The worker pool is a measured knob (see `LoadPlan::apply_inference_pool`), so the rule is
+    /// spelled out here instead of being left to whatever the box happens to report.
     #[test]
     fn worker_threads_pins_first_and_physical_cores_otherwise() {
         struct Case {
@@ -912,7 +1008,9 @@ mod tests {
     #[test]
     fn physical_cores_count_distinct_package_and_core_ids() {
         let cpu = |package: usize, core: usize| {
-            format!("processor : x\nphysical id : {package}\ncpu cores : n/a\nsiblings : n/a\ncore id : {core}\n")
+            format!(
+                "processor : x\nphysical id : {package}\ncpu cores : n/a\nsiblings : n/a\ncore id : {core}\n"
+            )
         };
         let smt: String = (0..8)
             .flat_map(|core| [cpu(0, core), cpu(0, core)])
@@ -1053,11 +1151,17 @@ mod tests {
                 "the harness (`dev/test.sh`, `dev/test-sink.sh`) runs the units",
                 "the harness runs the units",
             ),
-            ("The tag is version one ten one (`v1.10.1`).", "The tag is version one ten one ."),
+            (
+                "The tag is version one ten one (`v1.10.1`).",
+                "The tag is version one ten one .",
+            ),
             // Nothing inside backticks is spoken: a command, a flag, a target triple, a version.
             ("Run `cargo fmt --all` now.", "Run now."),
             ("Filter `git -C public log` now.", "Filter now."),
-            ("`x86_64-unknown-linux-gnu` is the target.", "is the target."),
+            (
+                "`x86_64-unknown-linux-gnu` is the target.",
+                "is the target.",
+            ),
             // A span holds its own text: the `#` inside it is no heading marker, and it is silent.
             ("see `## v1.11.0` now", "see now"),
             ("Only a span: `git status`", "Only a span:"),
@@ -1080,10 +1184,7 @@ mod tests {
             ),
             // A pair opened at one line end and closed on the next is one pair, because the pair rule is
             // judged after the lines are joined.
-            (
-                "notes (`dev/test.sh`\n`dev/test-sink.sh`) end",
-                "notes end",
-            ),
+            ("notes (`dev/test.sh`\n`dev/test-sink.sh`) end", "notes end"),
             (
                 "Done.\n```rust\nlet x = foo(bar);\n```\nAll green.",
                 "Done. All green.",
@@ -1119,7 +1220,10 @@ mod tests {
             ("```md\n## Gates\n```\nAfter.", "After."),
             // A quote block is the word Quote and its words: the marker is replaced, once per block
             // (ADR-0044).
-            ("> The owner wrote this, and I am quoting it.", "Quote. The owner wrote this, and I am quoting it."),
+            (
+                "> The owner wrote this, and I am quoting it.",
+                "Quote. The owner wrote this, and I am quoting it.",
+            ),
             (
                 "> First quoted line.\n> Second quoted line.\nBack to my own words.",
                 "Quote. First quoted line. Second quoted line. Back to my own words.",
@@ -1133,22 +1237,119 @@ mod tests {
             ("a > b compares two numbers", "a > b compares two numbers"),
             ("--> not a marker", "--> not a marker"),
             // A `>` that is a marker with no space after it, as CommonMark reads it.
-            (">no space after the marker", "Quote. no space after the marker"),
+            (
+                ">no space after the marker",
+                "Quote. no space after the marker",
+            ),
             // Once means once: the rest of the run is spoken without the word.
             ("> One.\n> Two.\n> Three.", "Quote. One. Two. Three."),
             // Any line that is not quoted ends a block, a blank line included, so two blocks are
             // announced twice.
-            ("> One block.\n\n> Another block.", "Quote. One block. Quote. Another block."),
-            ("> A quote.\nMy own line.\n> A second quote.", "Quote. A quote. My own line. Quote. A second quote."),
+            (
+                "> One block.\n\n> Another block.",
+                "Quote. One block. Quote. Another block.",
+            ),
+            (
+                "> A quote.\nMy own line.\n> A second quote.",
+                "Quote. A quote. My own line. Quote. A second quote.",
+            ),
             // A quoted line with no words of its own does not spend the word: the first quoted line
             // holding any is the one announced.
-            (">\n> Text after an empty marker.", "Quote. Text after an empty marker."),
+            (
+                ">\n> Text after an empty marker.",
+                "Quote. Text after an empty marker.",
+            ),
             // A fence ends a block, and its own lines are never quoted.
-            ("> Quoted.\n```rust\nlet x = 1;\n```\n> After the fence.", "Quote. Quoted. Quote. After the fence."),
+            (
+                "> Quoted.\n```rust\nlet x = 1;\n```\n> After the fence.",
+                "Quote. Quoted. Quote. After the fence.",
+            ),
             // A table row is invisible to a voice, so it cannot end a block either.
-            ("> Quoted.\n| a | b |\n> Still the same block.", "Quote. Quoted. Still the same block."),
+            (
+                "> Quoted.\n| a | b |\n> Still the same block.",
+                "Quote. Quoted. Still the same block.",
+            ),
             // A quoted line whose only content is a span: the span is gone, the word is not.
             ("> `git status`", "Quote."),
+        ];
+        for (written, spoken) in cases {
+            assert_eq!(spoken_text(written), *spoken, "for {written:?}");
+        }
+    }
+
+    /// What the glossary hands the model for coding lingo (ADR-0053): a term written as a word of its own
+    /// is spoken as its phrase, whatever its capitals and whatever sits around it, and so is a term
+    /// written as a whole inline span. A term that is part of a longer word is not, and neither is a span
+    /// holding anything more than the term.
+    #[test]
+    fn the_glossary_speaks_the_three_standard_streams() {
+        let cases: &[(&str, &str)] = &[
+            // The case the owner filed the Card with.
+            (
+                "Today it goes to stderr in three sentences",
+                "Today it goes to standard error in three sentences",
+            ),
+            (
+                "stdout carries the answer, stdin is the prompt, stderr is the noise",
+                "standard output carries the answer, standard input is the prompt, standard error is the noise",
+            ),
+            // Capitals are not part of the word a term is.
+            (
+                "Stderr and STDERR and StdErr are all the same word",
+                "standard error and standard error and standard error are all the same word",
+            ),
+            // What the agent wrote around the term goes back on the phrase, so a term that closed a
+            // sentence still ends one, and a term in a pair of parentheses keeps the pair.
+            ("it goes to stderr.", "it goes to standard error."),
+            (
+                "stderr: the noise stream",
+                "standard error: the noise stream",
+            ),
+            (
+                "(stderr) and [stderr] and \"stderr\"",
+                "(standard error) and [standard error] and \"standard error\"",
+            ),
+            // Only a whole word is a term: a longer word, a hyphenated compound, a possessive and an
+            // environment variable's name are handed over as written.
+            (
+                "stderrno and stderr-only and stderr's and ZOT_SPEAKS_STDERR stay",
+                "stderrno and stderr-only and stderr's and ZOT_SPEAKS_STDERR stay",
+            ),
+            // A span holding nothing but a term is the exception to the span rule, the owner's ruling of
+            // 2026-11-30 on ADR-0053: the name is written for the eye, and the voice is handed the phrase
+            // rather than nothing. A pair holding such a span holds words, so it is kept too.
+            ("Run `stderr` now.", "Run standard error now."),
+            ("`stderr`", "standard error"),
+            (
+                "the (`stderr`) pair is kept",
+                "the (standard error) pair is kept",
+            ),
+            ("see (`stderr`)", "see (standard error)"),
+            // The house shape of a gloss is never spoken twice: a line that already says the phrase takes
+            // its exact form out as before, so the pair holding it is wordless and goes with it.
+            (
+                "standard error (`stderr`) is the noise stream",
+                "standard error is the noise stream",
+            ),
+            // A span is glossed only when its whole content is one term. A span holding a sentence or two
+            // terms is code and not a name, so ADR-0039 stands for it, and a fenced block is silent.
+            ("`stderr is the noise stream`", ""),
+            ("`stderr stdout`", ""),
+            ("`git status`", ""),
+            ("```sh\nstderr\n```\ndone", "done"),
+            // The check is the line the span sits on, and only for that phrase: another term on the same
+            // line is still glossed.
+            (
+                "standard error (`stderr`) and `stdout`",
+                "standard error and standard output",
+            ),
+            // The rule reaches a heading and a quote block, where the term is a word of its own.
+            ("## stderr handling", "standard error handling."),
+            ("## stderr", "standard error."),
+            (
+                "> stderr is not stdout",
+                "Quote. standard error is not standard output",
+            ),
         ];
         for (written, spoken) in cases {
             assert_eq!(spoken_text(written), *spoken, "for {written:?}");

@@ -1,7 +1,7 @@
 // Slice 3 validation harness (not shipped as a binary; only `cargo run --example`).
 //
 // Proves the ptts pipeline the extension ships, measured through the shipped loader
-// (`tts::load_synth`: cache precedence, `RAYON_NUM_THREADS` sizing, `Quant::F32`, voice
+// (`tts::load_synth`: cache precedence, the pool width asked of `xn`, `Quant::F32`, voice
 // registration) rather than a re-implementation of it:
 //   * the model resolves from the local HF cache (no hub/TLS),
 //   * a CPU F32 synth speaking the settings' default voice streams real audio,
@@ -12,7 +12,7 @@
 
 use std::time::Instant;
 
-use zot_speaks::{cache, settings, tts, voices};
+use zot_speaks::{settings, tts, voices};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let text = std::env::args().nth(1).unwrap_or_else(|| {
@@ -23,14 +23,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let t0 = Instant::now();
-    let catalog = voices::catalog(&cache::hf_hub(), tts::MODEL_LANGUAGE);
-    let synth = tts::load_synth(&catalog)?;
+    let plan = tts::LoadPlan::from_env();
+    plan.apply_inference_pool();
+    let catalog = voices::catalog(&plan.hub, tts::MODEL_LANGUAGE);
+    let synth = tts::load_synth(&catalog, &plan)?;
     let rate = synth.sample_rate();
     println!(
-        "loaded+built in {:.1?}  sample_rate={rate}  voices={}  RAYON_NUM_THREADS={}",
+        "loaded+built in {:.1?}  sample_rate={rate}  voices={}  workers={}",
         t0.elapsed(),
         synth.voices().len(),
-        std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "?".to_string()),
+        plan.threads,
     );
 
     let settings = settings::Settings::default();

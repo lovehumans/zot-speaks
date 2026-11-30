@@ -23,7 +23,21 @@ extension does and how to run it, see [../README.md](../README.md).
   heard has to be in the words it writes around the spans, and a pair of parentheses holding no
   words is dropped as well: it is what a deleted span leaves behind, not a beat the voice can
   breathe at. Backticks are paired, so a line with an odd number of them keeps its tail instead of
-  eating the rest of the message.
+  eating the rest of the message. One span is the exception: a span holding nothing but a term the
+  glossary below can pronounce.
+  The glossary speaks for coding lingo (ADR-0053): the word `stderr` is handed over as "standard error",
+  `stdout` as "standard output" and `stdin` as "standard input", which are words a voice can pronounce.
+  Over prose it runs last, after the rules above. It is also the exception to the span rule, the owner's
+  ruling of 2026-11-30 on ADR-0053: a span holding nothing but a term is spoken as its phrase, and a
+  parenthesis pair holding such a span holds words and is kept. A span whose line already says the phrase
+  is dropped as before, so the house shape of a gloss is never heard twice: "standard error (`stderr`)"
+  is read as "standard error". There the alternative to the phrase is silence anyway; in prose the
+  alternative is the lingo itself, so prose is always glossed. A term is matched only as a whole word of
+  its own, whatever its capitals, so `stderr-only`, `stderrno`, `stderr's` and `ZOT_SPEAKS_STDERR` are
+  read as written, and a span holding more than the term is code rather than a name, so it stays silent,
+  as does a term inside a fenced block. What the agent wrote around the term goes back on the phrase, so
+  a full stop that closed the term is still the breath after it. The list is a constant in `src/tts.rs`
+  and the owner's to grow; it has no setting and no panel row, for the reason ADR-0031 decision 5 gives.
   It is called in `zot_speaks::queue`, where every utterance passes before the pipeline is asked to
   speak it — auto speak, `/tts`, `/tts <text>`, a panel audition — and an utterance with nothing
   speakable left in it is never handed to the pipeline at all (ADR-0047). The filter is small because
@@ -37,7 +51,14 @@ extension does and how to run it, see [../README.md](../README.md).
   filter, "Run the formatter over all targets with the provided command `cargo fmt --all -- --check`."
   arrives with the flag quoted and arrives as "Run the formatter over all targets with the provided
   command.", the heading `## Run the formatter (`cargo fmt`)` arrives as `Run the formatter.` and the
-  quoted line `> The owner wrote this` arrives with its `>` and arrives as "Quote. The owner wrote this".
+  quoted line `> The owner wrote this` arrives with its `>` and arrives as "Quote. The owner wrote this",
+  and `Today it goes to stderr in three sentences, and stdout carries the answer.` arrives carrying both
+  names and arrives as "Today it goes to standard error in three sentences, and standard output carries the
+  answer.", while the span `` `stderr` `` arrives as `Run 'stderr' now` and arrives as "Run standard error
+  now": the backticks reach the model as a quote around a name it cannot read. The block `` `standard
+  error (`stderr`) is one phrase, and stderr-only is one word.` `` arrives as "standard error is one phrase,
+  and stderr-only is one word.": the exact form is taken out because the line already says the phrase, and
+  the compound is the agent's own word.
 * Audio: the volume dial is applied inside the synthesis chain — `Gain` in decibels, then a `Limiter`
   holding the utterance under −1 dBFS — before the first chunk leaves the model. Each chunk is
   converted to mono s16le and written to the stdin of `ffplay`, the one external program this
@@ -90,7 +111,11 @@ the panel is where you find out whether it landed. Like the body, every footer r
 columns, so moving the cursor never changes the panel's height; the caption is padded to exactly that
 width, so it never wraps either. Every body row is held to that cap by one check at the edge of the
 panel rather than by each row builder clipping its own tail, and what overflows loses the end of its
-value, marked with `…`. In the main view the label column is what gives way first: it is sized to the
+value, marked with `…`. The cap is 70 columns, and since zot 0.4.91 it drops to the width the host
+reports in its `panel_resize` frame, so a terminal narrower than 70 gets rows that fit it instead of
+rows zot splits into extra screen rows. A footer is never clipped, because a clipped footer would drop
+a key hint, so the longest of them can still take a second row on a narrow terminal.
+In the main view the label column is what gives way first: it is sized to the
 longest label there is (`Temperature`, 11 columns), because a long voice name is rarer than a long
 label. It sits in the body rather than in the footer because a footer is one
 string: zot prints a newline inside it while still counting it as a single row, so each repaint left a
@@ -128,8 +153,8 @@ rest of the list keeps the catalog's order, and the cursor stays on the voice yo
 
 The name column widens to the longest name in the catalog (English names reach 26 characters),
 so the `│` delimiter always lands in one column and metadata never collides with a name. The
-block under the list is always exactly two rows — descriptions are wrapped and truncated to 70
-columns by the panel itself — because a frame of a different height would make zot re-center
+block under the list is always exactly two rows — descriptions are wrapped and truncated to the
+panel's own width by the panel itself — because a frame of a different height would make zot re-center
 the panel and the whole list would jump every time the cursor moved.
 
 `enter` selects a **ready** voice and returns to the main view. A `(not downloaded)`
@@ -192,6 +217,16 @@ line ends it — so a broken player cannot turn an explanation into an endless r
 Settings persist to `<data_dir>/settings.json` (written on the first run with a sensible
 default voice, then on every change), so voice / volume / speed / temperature / favorites /
 auto-speak survive across sessions and are picked up by the next `/tts`.
+
+`zot_speaks::settings::SettingsStore` is the only code that opens that file. It is handed the
+directory at the handshake, names the file itself, and reports a fault instead of deciding where a
+message goes. A file that is not there is the first run, and no fault. A file that is there and
+cannot be read or parsed is shown as one red row at the bottom of the `/tts-settings` panel, in place
+of the version caption — `Settings unreadable. Check error logs.` — with the reason on the
+extension's own log line, where `zot ext logs zot-speaks` shows it. Such a file is left as its owner
+wrote it: the session runs on defaults, and nothing is written over a file this extension could not
+read. A write that fails says `Settings unsaveable. Check error logs.` until a write succeeds, and a
+host that names no directory says `No settings dir. Check error logs.` for the whole run.
 
 `data_dir` is the extension's own installed directory — `<project>/.zot/extensions/zot-speaks`,
 or `$ZOT_HOME/extensions/zot-speaks` for a global install — so that file lives beside its
@@ -377,7 +412,7 @@ Model and voice snapshots are looked up under the first of:
 One model can have two snapshots in one cache: a cache warm fetches the revision the `ptts` release
 running it names as its default, and another release names another. The extension does not leave the
 choice to a directory listing. It loads the revision named in `src/tts.rs` as `MODEL_REVISION`, today
-`92741c5b…`, which is what `ptts` 0.7.1 and `just fetch-model` fetch. A cache holding some other
+`92741c5b…`, which is what `ptts` 0.8.0 and `just fetch-model` fetch. A cache holding some other
 snapshot and not that one still speaks — it uses what it has, the same one on every run, and says once
 on stderr what it loaded:
 
@@ -434,20 +469,22 @@ Two filters decide what is offered:
 
 ## Tuning the inference
 
-**`ZOT_TTS_THREADS=<n>`** sets how many worker threads inference may use. It is exported as
-`RAYON_NUM_THREADS`, because that is the variable the pool actually reads: `ptts` parallelises
-through `xn`, whose work-stealing pool is rayon's, and rayon sizes that pool from `RAYON_NUM_THREADS`
-— and fixes its width the first time it is used, which is why the pin is applied before the model is
-loaded rather than per request.
+**`ZOT_TTS_THREADS=<n>`** sets how many worker threads inference may use. It is asked of `xn`, the
+crate `ptts` computes through: `xn::set_num_threads` stores the width, `xn` builds its own worker
+pool at that width the first time it is used (`xn-0.2.15/src/threadpool.rs:153`), and a run that never
+asked gets `RAYON_NUM_THREADS` or the processor's logical count instead (`xn-0.2.15/src/utils.rs:17-27`).
+That fixing is why the pin is read once, on the thread that starts the load, and asked there before any
+inference happens rather than per request.
 
 The default is one worker per **physical** core: the distinct (`physical id`, `core id`) pairs in
 `/proc/cpuinfo`, clamped to what `available_parallelism()` reports — 8 here, on a Ryzen 7 7800X3D with 16
 logical CPUs. A kernel that names no core ids (some ARM ones do not) gets the logical count instead.
 `ZOT_TTS_THREADS=<n>` overrides the rule with any positive number, larger than the core count if you know
 your box better; `0` or a value that does not parse is not a pin, and the rule is used without saying so.
-The `OMP_NUM_THREADS` and `ORT_*` variables the same function still exports alongside `RAYON_NUM_THREADS`
-are read by nothing in the dependency tree (there is no ONNX Runtime in `Cargo.lock`), so a pin written
-into them changes nothing — which is exactly what this extension did before 2026-10-29.
+Until 2026-11-29 the same call also exported `OMP_NUM_THREADS` and two `ORT_*` variables into the
+process. Neither has any reader in this dependency tree (there is no ONNX Runtime in `Cargo.lock`), and
+`OMP_NUM_THREADS` was measured as a pin that moved nothing: identical timings at 8 and 16, which is what
+ADR-0016 recorded.
 
 Measured through the extension's own library path (`examples/stream_smoke.rs`, one 8.00 s utterance, 3
 reps per point): time to first sound 29–32 ms at 8 workers, 33–39 ms at 4, 49–52 ms at 16, 83–102 ms at 2,

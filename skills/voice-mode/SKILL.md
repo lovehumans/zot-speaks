@@ -86,6 +86,8 @@ two hundred milliseconds, just under forty cases, with no grouping spaces, no
 colon clock and no unit you cannot pronounce. When the exact figure has to be
 heard, write it out in words, and keep `7458792` in a table or a code span.
 
+A dash reads as "to" only with plain digits on both ends and no em dash: write a range in words.
+
 ## Say less
 
 One point per message. Lead with the answer, then at most a sentence of reason,

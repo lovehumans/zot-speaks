@@ -6,6 +6,15 @@ published CI feeds that section to `gh release create --notes-file`. A Release's
 afterwards; a published tag cannot — which is why the notes live in a tracked file instead of in the
 tag message.
 
+## v1.12.0 — Flexible panel width, surfacing errors, phonemization glossary, cleaner audio
+
+- **The settings panel follows your terminal width.** requires zot 0.4.91.
+- **A settings fault is shown, and named.** When `settings.json` is there but cannot be read, the panel's last row turns red and reads `Settings unreadable. Check error logs.` in place of the version caption. A write that fails reads `Settings unsaveable. Check error logs.` until a write succeeds, and a host that names no settings directory reads `No settings dir. Check error logs.` for the rest of the run. The reason itself, the parse error or the complaint from the operating system, goes to the extension's log, where `zot ext logs zot-speaks` shows it.
+- **Phonemization Glossary: Coding lingo is spoken as words.** The word `stderr` is now read aloud as "standard error", `stdout` as "standard output" and `stdin` as "standard input". When the gloss words around an inline code block already say the phrase, the exact form stays for the eye and is not said a second time. The list is short on purpose and grows by request. May add settings for that in the future.
+- **Whole-number ranges and prices are read in words.** The synthesis library is ptts 0.8.0 (it was 0.7.1), and two readings changed. A range written with an en dash, `2024–25`, is read as "2024 to 25"; the dash used to vanish, while the same range written with an ordinary hyphen already read that way. A price written with a space between the sign and the number, `$ 5`, is read as "5 dollars"; the sign used to be handed to the model exactly as written, and the tight form `$5` already read as 5 dollars. What is not covered: a range whose ends carry letters, like the speed range `0.5x–2.0x`, still loses its dash on both library versions. Nothing to configure: inference is still CPU-only, and no setting moved.
+- **A chunk no longer starts with a click.** A long answer is spoken in pieces, and each piece used to begin with a short click in the silence before its first word. The library now fades in the first 20 milliseconds of every piece, which flattens the burst that used to sit there. Whether that click was ever audible over the speech is a listening question, not a measurement one.
+- **Under the hood: improved handling of edge cases.** Lots of smaller changes that you'll notice only in case of errors.
+
 ## v1.11.2 — A note no longer names the extension
 
 - **Shorter notes.** zot already labels a note with the extension that sent it, so this extension stopped writing its own name into the sentence: a note now reads `speaking as Maeve at temp 1.00, vol 100%, speed 1.0x`, and `/tts` answers `playback unavailable (model failed to load)` instead of naming itself. Lines in the extension's log keep the name, because nothing there labels who wrote them.

@@ -40,6 +40,9 @@
 //! is one utterance except `Explain`, which the caller repeats until it is cut off.
 
 use std::path::PathBuf;
+
+use serde_json::{Value, json};
+
 use zot_speaks::settings::Settings;
 use zot_speaks::voices::VoiceInfo;
 
@@ -63,14 +66,14 @@ const TEMPERATURE_ROW: usize = 3;
 const AUTO_SPEAK_ROW: usize = 4;
 /// Floor for the picker's name column; it grows to fit the longest catalog name.
 const MIN_NAME_WIDTH: usize = 18;
-/// Detail rows under the voice list, and the widest panel line we ever emit. Every line is
-/// indented by `ROW_INDENT`, so description text wraps to `DETAIL_WIDTH - ROW_INDENT`. zot
-/// wraps body lines to the terminal width and gives us no width to work with, so 70 columns
-/// keeps every row on one screen row of an 80-column terminal.
+/// Detail rows under the voice list, and the ceiling on the width of any panel line we emit.
+/// Every detail line is indented by `ROW_INDENT`, so description text wraps to the panel's width
+/// minus that indent. zot wraps body lines to the terminal width and since 0.4.91 reports that
+/// width in `panel_resize`; 70 columns is what we use until a frame says otherwise, and the widest
+/// row we ever ask for, chosen so every row fits on one screen row of an 80-column terminal.
 const DETAIL_ROWS: usize = 2;
 const DETAIL_WIDTH: usize = 70;
 const ROW_INDENT: usize = 2;
-const DETAIL_TEXT_WIDTH: usize = DETAIL_WIDTH - ROW_INDENT;
 /// A main row's label column: the width of the longest label the main view has, `Temperature`, and a
 /// value is separated from that column by one space rather than by the padding alone, so the shortest
 /// rows are not butted against their own names. It is the column that gives way when a Voice row
@@ -82,6 +85,12 @@ const LABEL_WIDTH: usize = 11;
 /// registers, so this names exactly what `zot ext list` and the installer report: the question
 /// "did the update land?" is answerable from the panel.
 const IDENTITY_LINE: &str = concat!(env!("CARGO_PKG_NAME"), " v", env!("CARGO_PKG_VERSION"));
+
+/// Red for the row that reports a settings fault. The host keeps extension-provided CSI SGR styling
+/// on body lines that are not selected, and keeps it across a wrapped row; this row is never
+/// selectable, so the colour survives whatever the panel does to its selectable rows.
+const FAULT_STYLE: &str = "\u{1b}[31m";
+const STYLE_RESET: &str = "\u{1b}[0m";
 
 /// The line a voice speaks when the cursor lands on it, and how much of its description may be
 /// read out. Whole descriptions run to 300 characters, which is far too long to listen to while
@@ -127,11 +136,19 @@ pub struct SettingsPanel {
     /// The project this session is running in. Auto-speak is scoped per project, so the panel
     /// needs to know which project it is editing on the user's behalf.
     project: PathBuf,
+    /// Columns zot wraps our body lines at, from its `panel_resize` frame. Capped at
+    /// `DETAIL_WIDTH` and starting there, because a host that sends no frame (older hosts, headless
+    /// modes) still wraps at its own width and 70 is the count that fits an 80-column terminal.
+    width: usize,
     /// Whether the panel has last asked the caller to keep explaining the Temperature row. The
     /// panel schedules no audio and owns no timer: this is only its memory of the request it made,
     /// so an arrow on that row does not restart a sentence that is already running, and walking off
     /// the row takes the request back with a `Silence`.
     explaining_temperature: bool,
+    /// A settings fault to name on the panel's last row, in place of the version caption. The run
+    /// loop hands over the sentence the settings module wrote (zot_speaks::settings::SettingsFault),
+    /// so the panel holds no file handle and decides nothing about when a fault is worth showing.
+    fault: Option<&'static str>,
 }
 
 impl SettingsPanel {
@@ -143,7 +160,9 @@ impl SettingsPanel {
             voices,
             settings: Settings::default(),
             project: PathBuf::from("."),
+            width: DETAIL_WIDTH,
             explaining_temperature: false,
+            fault: None,
         }
     }
 
@@ -152,6 +171,25 @@ impl SettingsPanel {
     /// row always describes the project the user is actually in.
     pub fn set_project(&mut self, project: PathBuf) {
         self.project = project;
+    }
+
+    /// Tell the panel the column count the host wraps panel lines at (`panel_resize.width`, a JSON
+    /// number). The frame follows a panel opening and repeats whenever the terminal is dragged, and
+    /// the count outlives the panel: the next open in the same session starts from it. A reported
+    /// width only ever lowers the cap, never raises it, so a wide terminal does not move the caption
+    /// or stretch a detail row. A number too small to lay out a row is not a measurement and changes
+    /// nothing.
+    pub fn set_width(&mut self, columns: u64) {
+        if columns >= (ROW_INDENT + 1) as u64 {
+            self.width = columns.min(DETAIL_WIDTH as u64) as usize;
+        }
+    }
+
+    /// Put the settings fault on the last row, or take it away (`None` while settings are being read
+    /// and written normally). The caller sets it wherever it builds a panel frame, so a row cannot
+    /// go stale and no view can hide a fault by redrawing.
+    pub fn set_fault(&mut self, fault: Option<&'static str>) {
+        self.fault = fault;
     }
 
     /// Sync the panel with the current settings (called when the panel opens).
@@ -166,6 +204,38 @@ impl SettingsPanel {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// The frame that replaces what the host is showing: this panel's own title, body and footer, with
+    /// the settings fault refreshed first so no redraw can hide one (see the note on `fault`). The run
+    /// loop writes what it hands back and decides nothing about the shape.
+    pub fn repaint(&mut self, fault: Option<&'static str>) -> Value {
+        self.set_fault(fault);
+        json!({
+            "type": "panel_render",
+            "panel_id": PANEL_ID,
+            "title": self.title(),
+            "lines": self.lines(),
+            "footer": self.footer(),
+        })
+    }
+
+    /// The answer that opens the panel. It repeats the body instead of sharing it with `repaint`
+    /// because it is a command response carrying the request id, and `json!` cannot splat fields into a
+    /// frame (measured in serde_json 1.0.154, which has no merge form).
+    pub fn open_response(&mut self, id: &str, fault: Option<&'static str>) -> Value {
+        self.set_fault(fault);
+        json!({
+            "type": "command_response",
+            "id": id,
+            "action": "open_panel",
+            "open_panel": {
+                "id": PANEL_ID,
+                "title": self.title(),
+                "lines": self.lines(),
+                "footer": self.footer(),
+            },
+        })
     }
 
     /// The picker block a voice belongs to: 0 pinned favorite, 1 ready, 2 not downloaded.
@@ -232,25 +302,34 @@ impl SettingsPanel {
             Mode::Main => self.main_lines(),
             Mode::Voice => self.voice_lines(),
         };
-        // What we are running, on the panel's last row and right-aligned, so it reads as a caption
-        // and not as a sixth setting. It is a body row rather than part of the footer because a footer
-        // is one string: zot prints a newline inside it but counts the footer as one row, so each
-        // repaint leaves a row of the previous frame behind the panel. Padded to `DETAIL_WIDTH`, the
-        // cap every row of this frame is held to, it is never wrapped either.
-        lines.push(format!(
-            "{}{IDENTITY_LINE}",
-            " ".repeat(DETAIL_WIDTH - IDENTITY_LINE.chars().count())
-        ));
+        // The panel's last row carries one of two things: what we are running, right-aligned so it
+        // reads as a caption and not as a sixth setting, or the sentence naming a settings fault, in
+        // red. A caption is the normal state, and a fault outranks it because a fault is why the
+        // version is worth asking about. It is a body row rather than part of the footer because a
+        // footer is one string: zot prints a newline inside it but counts the footer as one row, so
+        // each repaint leaves a row of the previous frame behind the panel. Padded to the cap every
+        // row of this frame is held to, a caption is never wrapped either; on a terminal narrower
+        // than the name itself the guard below cuts it like any other row. A fault row is short
+        // enough to need no padding, and the same guard cuts it if a future sentence is not.
+        lines.push(match self.fault {
+            Some(fault) => format!("{FAULT_STYLE}{fault}{STYLE_RESET}"),
+            None => format!(
+                "{}{IDENTITY_LINE}",
+                " ".repeat(self.width.saturating_sub(IDENTITY_LINE.chars().count()))
+            ),
+        });
         // One width guard for every row the panel emits, here rather than in each row builder: zot
-        // wraps a body line to the terminal width and gives us no width to work with, and a wrapped
-        // row is a panel that changes height between repaints (ADR-0014). What is over the cap loses
-        // its tail, marked with `…`, rather than a name or a label losing columns. Two builders keep
-        // their own arithmetic: `detail_lines` wraps to `DETAIL_TEXT_WIDTH` because it is the only
-        // code that knows the description block is exactly `DETAIL_ROWS` indented rows, and `footer`
-        // is left whole because clipping it would drop a key hint (ADR-0021).
+        // wraps a body line to the terminal width, and a wrapped row is a panel that changes height
+        // between repaints (ADR-0014). The cap is the width the host reports, so a terminal dragged
+        // narrower than 70 columns gets rows that fit it instead of rows zot splits in two. What is
+        // over the cap loses its tail, marked with `…`, rather than a name or a label losing
+        // columns. Two builders keep their own arithmetic: `detail_lines` wraps to the cap minus the
+        // indent because it is the only code that knows the description block is exactly `DETAIL_ROWS`
+        // indented rows, and `footer` is left whole because clipping it would drop a key hint
+        // (ADR-0021).
         for line in lines.iter_mut() {
-            if line.chars().count() > DETAIL_WIDTH {
-                clip(line, DETAIL_WIDTH);
+            if printed_width(line) > self.width {
+                clip(line, self.width);
             }
         }
         lines
@@ -400,24 +479,25 @@ impl SettingsPanel {
     /// The two rows under the list: a ready voice's description, or the command that would
     /// fetch a not-downloaded one.
     ///
-    /// Always exactly `DETAIL_ROWS` rows, each at most `DETAIL_WIDTH` columns wide once
-    /// indented. zot wraps body lines to the terminal width and centers the panel vertically,
-    /// so a description that happened to need one row instead of two used to resize the panel
-    /// and make the whole 37-row list jump while you arrowed through it.
+    /// Always exactly `DETAIL_ROWS` rows, each at most the panel's width once indented. zot wraps
+    /// body lines to the terminal width and centers the panel vertically, so a description that
+    /// happened to need one row instead of two used to resize the panel and make the whole 37-row
+    /// list jump while you arrowed through it.
     fn detail_lines(&self) -> Vec<String> {
         let indent = " ".repeat(ROW_INDENT);
+        let text_width = self.width.saturating_sub(ROW_INDENT);
         let mut rows = match self.voices.get(self.voice_idx) {
             Some(voice) if voice.available => wrap_rows(
                 voice
                     .description
                     .as_deref()
                     .unwrap_or("no description in the catalog"),
-                DETAIL_TEXT_WIDTH,
+                text_width,
             ),
             Some(voice) => {
                 let command = format!("./ptts --voice \"{}\" \"hi\"", voice.name);
                 let mut rows = vec!["not downloaded — fetch it once:".to_string()];
-                rows.extend(wrap_rows(&command, DETAIL_TEXT_WIDTH));
+                rows.extend(wrap_rows(&command, text_width));
                 rows
             }
             None => Vec::new(),
@@ -425,7 +505,7 @@ impl SettingsPanel {
         if rows.len() > DETAIL_ROWS {
             rows.truncate(DETAIL_ROWS);
             if let Some(last) = rows.last_mut() {
-                mark_continued(last, DETAIL_TEXT_WIDTH);
+                mark_continued(last, text_width);
             }
         }
         rows.resize(DETAIL_ROWS, String::new());
@@ -512,14 +592,14 @@ impl SettingsPanel {
             "enter" => {
                 // Commit only ready voices; a not-downloaded one stays put (its hint already shows).
                 let mut changed = false;
-                if let Some(voice) = self.voices.get(self.voice_idx) {
-                    if voice.available {
-                        if self.settings.voice != voice.name {
-                            self.settings.voice = voice.name.clone();
-                            changed = true;
-                        }
-                        self.mode = Mode::Main;
+                if let Some(voice) = self.voices.get(self.voice_idx)
+                    && voice.available
+                {
+                    if self.settings.voice != voice.name {
+                        self.settings.voice = voice.name.clone();
+                        changed = true;
                     }
+                    self.mode = Mode::Main;
                 }
                 // No preview here: its voice is already talking, and cutting it off would make
                 // selecting feel like losing it.
@@ -541,8 +621,8 @@ impl SettingsPanel {
                     Some(name) => {
                         self.settings.toggle_favorite(&name);
                         self.order_voices(); // the pinned voice moves up into the favorite block
-                                             // Same voice, now pinned: hearing it again confirms the pin landed, and it
-                                             // is also what a favorite sounds like.
+                        // Same voice, now pinned: hearing it again confirms the pin landed, and it
+                        // is also what a favorite sounds like.
                         stay_changed(true, self.preview_voice())
                     }
                     None => stay(None),
@@ -814,15 +894,57 @@ fn wrap_rows(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// Overwrite `row` with a version that ends in `…` and never exceeds `width` characters.
+/// Overwrite `row` with a version that ends in `…` and never exceeds `width` printed columns, keeping
+/// the row's own colour and closing it after the ellipsis.
 fn clip(row: &mut String, width: usize) {
-    let mut cut: String = row
+    let style = leading_style(row);
+    let mut cut: String = strip_style(row)
         .trim_end()
         .chars()
         .take(width.saturating_sub(1))
         .collect();
     cut.push('…');
-    *row = cut;
+    *row = if style.is_empty() {
+        cut
+    } else {
+        format!("{style}{cut}{STYLE_RESET}")
+    };
+}
+
+/// Columns a row occupies once the host has applied its styling, which is what `width` measures.
+/// Counting the escape bytes instead would clip a styled row by however many bytes its colour costs.
+fn printed_width(row: &str) -> usize {
+    strip_style(row).chars().count()
+}
+
+/// The row with its CSI SGR sequences taken out: the part a terminal prints.
+fn strip_style(row: &str) -> String {
+    let mut plain = String::with_capacity(row.len());
+    let mut rest = row;
+    while let Some(start) = rest.find("\u{1b}[") {
+        plain.push_str(&rest[..start]);
+        match rest[start..].find('m') {
+            Some(end) => rest = &rest[start + end + 1..],
+            None => {
+                plain.push_str(&rest[start..]);
+                return plain;
+            }
+        }
+    }
+    plain.push_str(rest);
+    plain
+}
+
+/// The colour a row starts with, if it has one. The only styled row we build puts its sequence at the
+/// very front, so a row that starts any other way has nothing to keep.
+fn leading_style(row: &str) -> String {
+    match row.strip_prefix("\u{1b}[") {
+        Some(rest) => match rest.find('m') {
+            Some(end) => format!("\u{1b}[{}", &rest[..=end]),
+            None => String::new(),
+        },
+        None => String::new(),
+    }
 }
 
 /// Mark that a dropped row's text continues past the end of this one, still within `width`.
@@ -897,15 +1019,21 @@ mod tests {
             .filter(|l| !l.contains("(not downloaded)"))
             .collect();
         // Two ready voices listed without the marker; two greyed with it.
-        assert!(lines
-            .iter()
-            .any(|l| l.contains("Miles") && !l.contains("(not downloaded)")));
-        assert!(lines
-            .iter()
-            .any(|l| l.contains("Zoey") && l.contains("(not downloaded)")));
-        assert!(lines
-            .iter()
-            .any(|l| l.contains("Alfie") && l.contains("(not downloaded)")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Miles") && !l.contains("(not downloaded)"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Zoey") && l.contains("(not downloaded)"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Alfie") && l.contains("(not downloaded)"))
+        );
         // A ready voice's detail line shows its description, not a fetch hint.
         assert!(ready_lines.iter().any(|l| l.contains("description")));
     }
@@ -1438,6 +1566,107 @@ mod tests {
         );
     }
 
+    /// The column count the host reports in `panel_resize` for a terminal narrower than our
+    /// ceiling, which is the case the frame exists for.
+    const NARROW_WIDTH: usize = 56;
+
+    /// The main view at its widest: the shipped catalog's longest name, pinned, with the full
+    /// catalog count beside it.
+    fn widest_main_view() -> SettingsPanel {
+        let mut panel = SettingsPanel::new(longest_name_catalog());
+        panel.open(&Settings {
+            voice: "The Thing Under the Stairs".into(),
+            favorites: vec!["The Thing Under the Stairs".into()],
+            ..Settings::default()
+        });
+        panel
+    }
+
+    #[test]
+    fn a_reported_terminal_width_fits_the_rows_without_changing_the_height() {
+        // zot wraps a body line at the width it measures and tells us that width in `panel_resize`.
+        // A 70-column row on a 56-column terminal is two screen rows, which is the height change
+        // ADR-0014 was written for: the panel jumps while you arrow through it.
+        let mut panel = widest_main_view();
+        let at_ceiling = panel.lines();
+        panel.set_width(NARROW_WIDTH as u64);
+        let narrowed = panel.lines();
+
+        assert_eq!(
+            narrowed.len(),
+            at_ceiling.len(),
+            "the panel's height changed with its width: {narrowed:?}"
+        );
+        for line in &narrowed {
+            assert!(
+                line.chars().count() <= NARROW_WIDTH,
+                "row too wide for a {}-column terminal ({} cols): {line}",
+                NARROW_WIDTH,
+                line.chars().count()
+            );
+        }
+        // The tail is what gives way here too, as it does at the ceiling: the label keeps its
+        // columns and so does the voice name.
+        assert!(
+            narrowed[VOICE_ROW].starts_with("> Voice"),
+            "the label lost columns: {}",
+            narrowed[VOICE_ROW]
+        );
+        assert!(
+            narrowed[VOICE_ROW].contains("The Thing Under the Stairs"),
+            "a long name lost its columns: {}",
+            narrowed[VOICE_ROW]
+        );
+        // The caption is right-aligned on the cap, so it sits at the terminal's own edge.
+        assert_eq!(narrowed[ROWS].chars().count(), NARROW_WIDTH);
+    }
+
+    #[test]
+    fn the_picker_fits_a_reported_terminal_and_keeps_its_rows() {
+        let mut panel = widest_main_view();
+        panel.on_key("enter", ""); // the voice picker
+        let at_ceiling = panel.lines().len();
+        panel.set_width(NARROW_WIDTH as u64);
+        let narrowed = panel.lines();
+        assert_eq!(
+            narrowed.len(),
+            at_ceiling,
+            "the picker's height changed with its width: {narrowed:?}"
+        );
+        for line in &narrowed {
+            assert!(
+                line.chars().count() <= NARROW_WIDTH,
+                "row too wide for a {}-column terminal ({} cols): {line}",
+                NARROW_WIDTH,
+                line.chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn a_reported_width_only_ever_lowers_the_cap() {
+        let mut panel = SettingsPanel::new(catalog());
+        panel.open(&Settings {
+            voice: "Miles".into(),
+            ..Settings::default()
+        });
+        // A wide terminal moves nothing: every row was built to fit 70 columns, and the caption
+        // stays where it has always been. Raising the cap would move it to the far edge for no gain.
+        panel.set_width(140);
+        assert_eq!(
+            panel.lines()[ROWS].chars().count(),
+            DETAIL_WIDTH,
+            "a wide terminal moved the caption"
+        );
+        // A number too small to lay out a row is not a measurement, so the fallback cap stands.
+        panel.set_width(ROW_INDENT as u64);
+        assert_eq!(
+            panel.lines()[ROWS].chars().count(),
+            DETAIL_WIDTH,
+            "a nonsense width was taken as a measurement"
+        );
+    }
+
     /// The shipped English catalog's worst case for the Voice row: its longest name, 26 characters
     /// (`The Thing Under the Stairs`), and 37 voices of 37 ready, so the count beside the name is
     /// as long as it ever gets.
@@ -1508,10 +1737,12 @@ mod tests {
         panel.on_key("enter", "");
         // Four voices total; wrapping up from index 0 should land on the last (Alfie).
         panel.on_key("up", "");
-        assert!(panel
-            .lines()
-            .iter()
-            .any(|l| l.contains(">") && l.contains("Alfie")));
+        assert!(
+            panel
+                .lines()
+                .iter()
+                .any(|l| l.contains(">") && l.contains("Alfie"))
+        );
     }
 
     #[test]
@@ -1766,10 +1997,12 @@ mod tests {
             "Miles",
             "the voice must not move out from under the cursor"
         );
-        assert!(panel
-            .lines()
-            .iter()
-            .any(|line| line.contains("★ 1 favorite")));
+        assert!(
+            panel
+                .lines()
+                .iter()
+                .any(|line| line.contains("★ 1 favorite"))
+        );
 
         panel.on_key("down", ""); // Juniper, the other ready voice
         assert_eq!(cursor_name(&panel), "Juniper");
@@ -2001,6 +2234,72 @@ mod tests {
         for _ in 0..catalog().len() * 2 {
             assert_eq!(panel.lines().len(), height, "{:?}", panel.lines());
             panel.on_key("down", "");
+        }
+    }
+
+    /// A settings fault takes the caption row: same height, red text, no version caption while the
+    /// fault stands, and the caption back when it is taken away.
+    #[test]
+    fn a_settings_fault_takes_the_caption_row_in_red() {
+        let mut panel = SettingsPanel::new(catalog());
+        panel.open(&Settings::default());
+        let clean = panel.lines();
+        assert!(
+            clean.last().unwrap().ends_with(IDENTITY_LINE),
+            "the caption is the normal last row"
+        );
+
+        panel.set_fault(Some("Settings unreadable. Check error logs."));
+        let faulty = panel.lines();
+        assert_eq!(faulty.len(), clean.len(), "the fault costs no row");
+        assert_eq!(
+            faulty.last().unwrap(),
+            &format!("{FAULT_STYLE}Settings unreadable. Check error logs.{STYLE_RESET}"),
+            "the row names the fault in red"
+        );
+
+        panel.set_fault(None);
+        assert_eq!(
+            panel.lines(),
+            clean,
+            "the caption is back once there is no fault"
+        );
+    }
+
+    /// The width guard measures columns a terminal prints, not the bytes a colour costs: a 38-character
+    /// sentence in a 20-column panel loses 18 printed characters and keeps its red.
+    #[test]
+    fn the_width_guard_counts_printed_columns_not_escape_bytes() {
+        let mut panel = SettingsPanel::new(catalog());
+        panel.open(&Settings::default());
+        panel.set_width(20);
+        panel.set_fault(Some("Settings unreadable. Check error logs."));
+        let row = panel.lines().pop().unwrap();
+        assert_eq!(
+            row,
+            format!("{FAULT_STYLE}Settings unreadable…{STYLE_RESET}"),
+            "{row:?}"
+        );
+        assert_eq!(
+            printed_width(&row),
+            20,
+            "the row fits the width the host reported"
+        );
+    }
+
+    /// Every main row still fits the narrow panel, escaped or not: the guard is one place for the
+    /// whole frame, and a row that wrapped would change the panel's height between repaints.
+    #[test]
+    fn a_narrow_panel_clips_every_row_to_the_columns_it_prints() {
+        let mut panel = SettingsPanel::new(catalog());
+        panel.open(&Settings::default());
+        for width in [20usize, 38, 55] {
+            panel.set_width(width as u64);
+            panel.set_fault(Some("No settings dir. Check error logs."));
+            let lines = panel.lines();
+            for line in &lines {
+                assert!(printed_width(line) <= width, "width {width}: {line:?}");
+            }
         }
     }
 }

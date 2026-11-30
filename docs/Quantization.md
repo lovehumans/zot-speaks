@@ -10,7 +10,7 @@ is also the recipe for measuring it on your own box.
 ## What is actually on disk
 
 `gradium/phonon-31m-en` publishes several weight encodings of the same model. The revision this
-artifact loads — `src/tts.rs` names `92741c5b…`, which is what `ptts` 0.7.1 and `just fetch-model` fetch —
+artifact loads — `src/tts.rs` names `92741c5b…`, which is what `ptts` 0.8.0 and `just fetch-model` fetch —
 and the older `8c64b55e…`, which is what `ptts` 0.4.0 fetched and what the tables below were measured on,
 carry the same weights and the same tokenizer: `model.safetensors` is 102 823 920 B with blob
 `sha256:8a04cf83…` in both, `tokenizer.json` is 277 967 B with blob `sha256:691a0006…` in both, and both
@@ -27,7 +27,7 @@ your cache holds is what you get — `zot-speaks` reads the cache and never down
 | `model.gguf`, `model.t8.gguf` | absent | older filenames `ptts` does not look for |
 
 `ptts` picks between them by the quantization it is asked for (`checkpoint::weight_candidates`, byte-identical
-in 0.4.0 and 0.7.1):
+in 0.4.0, 0.7.1 and 0.8.0):
 `Q4k` → `model.q4k.gguf` else safetensors; `Q80` → `model.q8.gguf` else safetensors; anything else,
 including `F32`, → safetensors else `model.q8.gguf`. Quantization here is CPU-only: `ptts` exposes `q8_0` and
 `q4k` for the CPU path and nothing for a GPU, and this extension is CPU-only by decision (ADR-0025) — the
@@ -40,7 +40,7 @@ not use it.
 else loaded. The utterance is 7.68 s of speech — *"The quick brown fox jumps over the lazy dog.
 Quantizing the weights does not change the words, only how fast and how much memory they take."* —
 voice `Miles`, seed `42`, temperature `0.3`, model passed as a local snapshot directory (so no Hub API
-call). Mean of 3 repetitions with `ptts 0.4.0` — the artifact now builds against 0.7.1, whose weight
+call). Mean of 3 repetitions with `ptts 0.4.0` — the artifact now builds against 0.8.0, whose weight
 candidate chain is the same, and these bench figures have not been re-run on it. Every number below is one
 the CLI reports about
 itself: `first chunk` from its `generated … (RTF=…, first chunk …ms)` line, `rtf` from the same line,

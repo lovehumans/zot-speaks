@@ -566,9 +566,9 @@ dependencies = [
 
 [[package]]
 name = "ptts"
-version = "0.7.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "776d41f81c1aee97ad351f9180316fe897114840367494e3e62131a1722309b1"
+checksum = "7a76ed4e03958816607e35e2320af59ea4a6dcd1024f61538eb247adf83e772b"
 dependencies = [
  "ebur128",
  "rand",
@@ -1085,9 +1085,9 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "xn"
-version = "0.2.14"
+version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "940d8e12d2ab81c93ca7a19d236329dcc4df0782fcaeb0891c188077e43f6e0f"
+checksum = "01354edeeb5f30afc9afd1c0b2a5593b59368c33565aca4577500195da86ec67"
 dependencies = [
  "byteorder",
  "half",
@@ -1296,8 +1296,9 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zot-speaks"
-version = "1.11.2"
+version = "1.12.0"
 dependencies = [
  "ptts",
  "serde_json",
+ "xn",
 ]

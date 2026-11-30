@@ -22,13 +22,17 @@
 //! upgrade.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 /// The meaning of the numbers in `settings.json`. Bump when a stored field changes meaning, and
-/// teach `load` to migrate the previous one.
+/// teach `read_file` to migrate the previous one.
 pub const SETTINGS_VERSION: u64 = 2;
+
+/// The file [`SettingsStore`] reads and writes. The name belongs to the module that owns the file, so
+/// the run loop hands the store a directory and nothing else.
+pub const SETTINGS_FILE: &str = "settings.json";
 
 pub const DEFAULT_TEMPERATURE: f32 = 0.3;
 /// `50%` on the panel: the voice's own level.
@@ -312,18 +316,21 @@ fn project_key(project: &Path) -> String {
         .into_owned()
 }
 
-/// Load `<data_dir>/settings.json`, falling back to defaults on any problem.
-pub fn load(path: &Path) -> Settings {
+/// Read the file and parse it, falling back to defaults for any value the file names badly.
+///
+/// `Ok(None)` means there is no file yet: the normal first run, and no fault. `Err` names why a file
+/// that *is* there cannot be used — the OS refused the read, or nothing in it parsed. A bad speed is
+/// neither of those: it is a value, clamped here and still noted on stderr as before, because the
+/// store owns the faults and not the channel a note travels on.
+fn read_file(path: &Path) -> Result<Option<Settings>, String> {
     let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(_) => return Settings::default(),
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("unreadable settings.json ({e})")),
     };
     let value: Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("zot-speaks: bad settings.json ({e}); using defaults");
-            return Settings::default();
-        }
+        Ok(value) => value,
+        Err(e) => return Err(format!("unparseable settings.json ({e})")),
     };
     let version = value
         .get("settings_version")
@@ -340,7 +347,7 @@ pub fn load(path: &Path) -> Settings {
         (v, Some(raw)) if v >= SETTINGS_VERSION => raw as f32,
         (_, Some(raw)) => (raw as f32) / VOLUME_GAIN_AT_FULL,
     };
-    Settings {
+    let settings = Settings {
         voice: value
             .get("voice")
             .and_then(Value::as_str)
@@ -378,7 +385,8 @@ pub fn load(path: &Path) -> Settings {
             })
             .unwrap_or_default(),
     }
-    .clamped()
+    .clamped();
+    Ok(Some(settings))
 }
 
 /// Two decimals: finer than either panel step (volume 5%, temperature 0.05), so the
@@ -387,7 +395,7 @@ fn quantized(value: f32) -> f64 {
     (f64::from(value) * 100.0).round() / 100.0
 }
 
-pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
+fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
     let body = serde_json::json!({
         "voice": settings.voice,
         "temperature": quantized(settings.temperature),
@@ -407,9 +415,119 @@ pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
     )
 }
 
+/// A settings problem the user has to be told about, and the words that say it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingsFault {
+    /// The file is there but cannot be used: the read failed or its contents did not parse. The
+    /// reason stays with the fault so the extension log can carry it.
+    Unreadable(String),
+    /// A write failed, for a reason the OS named.
+    Unsaveable(String),
+    /// The host named no directory, so nothing can be read or saved for the rest of the run.
+    NoDirectory,
+}
+
+impl SettingsFault {
+    /// What the user sees: one short row that names no path, since the panel row it replaces is 18
+    /// characters today (`SettingsPanel`'s version caption). The detail a fault carries goes to the
+    /// log, never to the row.
+    pub fn sentence(&self) -> &'static str {
+        match self {
+            SettingsFault::Unreadable(_) => "Settings unreadable. Check error logs.",
+            SettingsFault::Unsaveable(_) => "Settings unsaveable. Check error logs.",
+            SettingsFault::NoDirectory => "No settings dir. Check error logs.",
+        }
+    }
+}
+
+/// The one door to `settings.json`. Built before the host names a directory, bound by the handshake,
+/// and from then on the only way in or out of the file.
+///
+/// It does not own the settings themselves — the run loop keeps its `Arc<Mutex<Settings>>` — and it
+/// decides no policy about which values to persist. It keeps two things: which directory the file
+/// lives in, and whether settings are currently being read and written normally.
+#[derive(Default)]
+pub struct SettingsStore {
+    dir: Option<PathBuf>,
+    /// A fault this run cannot outlive: no directory, or a file that could not be read.
+    permanent: Option<SettingsFault>,
+    /// A write that failed. A write that works takes it away, so one saved edit heals the row.
+    write_fault: Option<SettingsFault>,
+}
+
+impl SettingsStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The handshake named the directory the file belongs in.
+    pub fn bind(&mut self, dir: &Path) {
+        self.dir = Some(dir.to_path_buf());
+    }
+
+    /// Read the file, and keep the fault for whatever stopped us reading a file that was there.
+    /// A file that is not there at all is the first run: defaults, and no fault.
+    pub fn read(&mut self) -> Settings {
+        let Some(dir) = &self.dir else {
+            self.permanent = Some(SettingsFault::NoDirectory);
+            return Settings::default();
+        };
+        match read_file(&dir.join(SETTINGS_FILE)) {
+            Ok(Some(settings)) => settings,
+            Ok(None) => Settings::default(),
+            Err(reason) => {
+                self.permanent = Some(SettingsFault::Unreadable(reason));
+                Settings::default()
+            }
+        }
+    }
+
+    /// Write the file. A failure is held until a write succeeds.
+    pub fn write(&mut self, settings: &Settings) -> Result<(), SettingsFault> {
+        let Some(dir) = &self.dir else {
+            self.permanent = Some(SettingsFault::NoDirectory);
+            return Err(SettingsFault::NoDirectory);
+        };
+        match save(&dir.join(SETTINGS_FILE), settings) {
+            Ok(()) => {
+                self.write_fault = None;
+                Ok(())
+            }
+            Err(e) => {
+                let fault = SettingsFault::Unsaveable(e.to_string());
+                self.write_fault = Some(fault.clone());
+                Err(fault)
+            }
+        }
+    }
+
+    /// What to tell the user: a fault the run cannot outlive outranks a write that failed (a file we
+    /// cannot read is the worse of the two, and it is the reason the next write would fail too).
+    pub fn fault(&self) -> Option<&SettingsFault> {
+        self.permanent.as_ref().or(self.write_fault.as_ref())
+    }
+
+    /// The sentence for that fault, or `None` while settings read and write normally.
+    pub fn sentence(&self) -> Option<&'static str> {
+        self.fault().map(SettingsFault::sentence)
+    }
+
+    /// Whether trying to write is pointless: a fault this run cannot outlive is the reason a write
+    /// would fail, and writing defaults over a file that is there but unreadable would replace the
+    /// user's own settings with ours. A write fault is not this — the next write may well land.
+    pub fn blocks_saving(&self) -> bool {
+        self.permanent.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The units read a file the way the store does, so a file that is not there reads as defaults.
+    fn load(path: &Path) -> Settings {
+        read_file(path).unwrap().unwrap_or_default()
+    }
 
     /// Scratch files live under $TMPDIR, never inside the crate.
     fn scratch(name: &str) -> std::path::PathBuf {
@@ -846,5 +964,134 @@ mod tests {
             !loaded.auto_speak_for(Path::new("/work/repo")),
             "the exception survives the file"
         );
+    }
+
+    /// The store is the only door: it names the file, writes it, and reads it back unchanged.
+    #[test]
+    fn the_store_writes_its_own_file_and_reads_it_back() {
+        let path = scratch("store-round-trip");
+        let dir = path.parent().unwrap();
+        let settings = Settings {
+            voice: "Maeve".to_string(),
+            volume: 0.75,
+            temperature: 0.4,
+            speed: Speed::from_tenths(13),
+            favorites: vec!["Maeve".to_string()],
+            auto_speak: true,
+            ..Settings::default()
+        };
+        let mut store = SettingsStore::new();
+        store.bind(dir);
+        store.write(&settings).unwrap();
+        assert!(
+            dir.join(SETTINGS_FILE).exists(),
+            "the store names its own file"
+        );
+        assert_eq!(store.read(), settings, "the file held what we wrote");
+        assert!(
+            store.fault().is_none(),
+            "a write and a read that work are no fault"
+        );
+    }
+
+    /// A file that is not there at all is the first run: defaults, and nothing to tell the user.
+    #[test]
+    fn a_missing_file_is_the_first_run_and_not_a_fault() {
+        let path = scratch("store-missing-file");
+        std::fs::remove_file(&path).ok();
+        let mut store = SettingsStore::new();
+        store.bind(path.parent().unwrap());
+        assert_eq!(store.read(), Settings::default());
+        assert!(
+            store.fault().is_none(),
+            "the first run has nothing to report"
+        );
+    }
+
+    /// A file that is there and cannot be parsed is a fault, and it carries its reason for the log.
+    #[test]
+    fn a_damaged_file_is_a_fault_that_names_why() {
+        let path = scratch("store-damaged");
+        std::fs::write(&path, r#"{"voice": "Maeve","#).unwrap();
+        let mut store = SettingsStore::new();
+        store.bind(path.parent().unwrap());
+        assert_eq!(store.read(), Settings::default(), "defaults still speak");
+        match store.fault() {
+            Some(SettingsFault::Unreadable(reason)) => assert!(
+                reason.contains("unparseable"),
+                "the fault has to say what went wrong: {reason}"
+            ),
+            other => panic!("expected an unreadable fault, got {other:?}"),
+        }
+        assert_eq!(
+            store.sentence(),
+            Some("Settings unreadable. Check error logs.")
+        );
+    }
+
+    /// A directory sitting where `settings.json` belongs is the laziest way to make a write fail.
+    #[test]
+    fn a_write_that_cannot_land_is_a_fault() {
+        let blocked = scratch("store-blocked-write");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let mut store = SettingsStore::new();
+        store.bind(blocked.parent().unwrap());
+        let written = store.write(&Settings::default());
+        match written {
+            Ok(()) => panic!("a directory where the file belongs is not a writable target"),
+            Err(SettingsFault::Unsaveable(reason)) => assert!(!reason.is_empty()),
+            Err(fault) => panic!("a write that failed is an unsaveable fault, got {fault:?}"),
+        }
+        assert_eq!(
+            store.sentence(),
+            Some("Settings unsaveable. Check error logs.")
+        );
+    }
+
+    /// One edit that does land takes the row away again: a write fault is not kept for the run.
+    #[test]
+    fn a_write_that_lands_clears_the_unsaveable_row() {
+        let blocked = scratch("store-healed-write");
+        std::fs::remove_file(&blocked).ok(); // a previous run may have left the file it saved
+        std::fs::create_dir_all(&blocked).unwrap();
+        let mut store = SettingsStore::new();
+        store.bind(blocked.parent().unwrap());
+        assert!(store.write(&Settings::default()).is_err());
+        std::fs::remove_dir(&blocked).unwrap(); // the path is a file's place again
+        store.write(&Settings::default()).unwrap();
+        assert!(
+            store.fault().is_none(),
+            "the row has to go when a write works"
+        );
+    }
+
+    /// A file we cannot read outranks a write that failed afterwards: it is why that write failed,
+    /// and it is the state the user has to fix.
+    #[test]
+    fn a_fault_that_outlives_the_run_outranks_a_failed_write() {
+        let blocked = scratch("store-both-faults");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let mut store = SettingsStore::new();
+        store.bind(blocked.parent().unwrap());
+        store.read(); // a directory where the file belongs: the read failed
+        store.write(&Settings::default()).unwrap_err();
+        assert_eq!(
+            store.sentence(),
+            Some("Settings unreadable. Check error logs."),
+            "the fault that outlives the run is the one to show"
+        );
+    }
+
+    /// Before the handshake there is no file to read or write, and the store says so.
+    #[test]
+    fn a_store_with_no_directory_reports_no_directory() {
+        let mut store = SettingsStore::new();
+        assert_eq!(store.read(), Settings::default());
+        let write = store.write(&Settings {
+            voice: "Maeve".to_string(),
+            ..Settings::default()
+        });
+        assert!(matches!(write, Err(SettingsFault::NoDirectory)));
+        assert_eq!(store.sentence(), Some("No settings dir. Check error logs."));
     }
 }

@@ -1,6 +1,6 @@
 {
   "name": "zot-speaks",
-  "version": "1.11.2",
+  "version": "1.12.0",
   "exec": "./zot-speaks",
   "args": [],
   "language": "rust",
