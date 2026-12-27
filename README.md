@@ -18,7 +18,7 @@ machine. No network access, no account, no cloud voice.
 |---|---|
 | ✅ Fully offline | ❌ No Cloud / online TTS of any kind, network access |
 | ✅ CPU-only inference → the GPU stays free for your local LLM | ❌ No Telemetry, accounts, anything that phones home |
-| ✅ A small English model, `gradium/phonon-31m-en`, with 37 voices | ❌ No Voice cloning |
+| ✅ A small English model, `gradium/phonon-31m-en`, with 42 voices | ❌ No Voice cloning |
 | ✅ Audio streams as it is generated, and stops cleanly | ❌ No multiple TTS engines  |
 | ✅ Pitch-invariant speed control | |
 | ✅ Auto-speak of the final answer, scoped per project | |
@@ -31,9 +31,9 @@ voice. Output is mono 24 kHz, streamed into `ffplay`'s stdin while it is being g
 
 - `ffplay`, which comes with `ffmpeg` (`apt install ffmpeg`, `brew install ffmpeg`). It is the one external program zot-speaks needs: it reads raw PCM from a pipe, so speech starts before the sentence is finished, and it is the player with a tempo control — which is what makes the Speed setting mean something.
 - CPU only — no GPU, no CUDA, no Metal. That is the point: the GPU stays free for your local LLM.
-- [The model](https://huggingface.co/gradium/phonon-31m-en) (99 MiB) and [the voices](https://huggingface.co/gradium/phonon-voices) (9 MiB) it uses must already be in your Hugging Face cache (helper scripts provided); this extension
-  reads the cache and never downloads. Cache location: `$HF_HUB_CACHE`, `$HF_HOME/hub`,
-  `$XDG_CACHE_HOME/huggingface/hub`, or `$HOME/.cache/huggingface/hub`.
+- [The model](https://huggingface.co/gradium/phonon-31m-en) (99 MiB) and [the voices](https://huggingface.co/gradium/phonon-voices) (10 MiB) it uses must already be in your Hugging Face cache (helper scripts provided); this extension
+  reads the cache and never downloads. Cache location: `$HF_HUB_CACHE`, `$HUGGINGFACE_HUB_CACHE`,
+  `$HF_HOME/hub`, `$XDG_CACHE_HOME/huggingface/hub`, or `$HOME/.cache/huggingface/hub`.
 - zot - obviously
 
 ## Usage
@@ -116,10 +116,11 @@ cd zot-speaks
 just install-release                    # or pin one: just install-release v1.7.8
 ```
 
-Then run `just bootstrap` once, before your first `/tts`: `zot-speaks` only ever reads the
-Hugging Face cache, so speech stays silent — with a loud warning about the missing snapshot —
-until it is filled. `just bootstrap` drives the upstream `ptts` CLI, and `just fetch-ptts` downloads the version
-this artifact is built against if you have no `ptts` yet. See [One-time bootstrap](#one-time-bootstrap) below.
+Then fill the model cache once, before your first `/tts`: `zot-speaks` only ever reads that cache, so
+speech stays silent — with a loud warning about the missing snapshot — until it is filled. The primary
+route is `just fetch-model-release`, which fetches the model from this project's GitHub Release with no
+CLI and no Hugging Face account; `just fetch-voices` then fills the named voices. See
+[One-time bootstrap](#one-time-bootstrap) below.
 
 Or fetch, verify and install by hand (no `just` needed):
 
@@ -249,26 +250,31 @@ test it, let me know!
 
 ### One-time bootstrap
 
-`zot-speaks` never downloads: it only reads the Hugging Face cache. Filling that cache is the one
-network step, and it needs the upstream `ptts` CLI in the cloned `zot-speaks` dir or on your `PATH` —
-`just fetch-ptts` downloads the version this artifact is built against, and the [official
-releases](https://github.com/gradium-ai/xn-ptts/releases) have every other one.
+`zot-speaks` never downloads: it only reads its local model cache (the Hugging Face layout). Filling
+that cache is the one network step, and the model now comes from this project's GitHub Release, verified
+against its checksum — no `ptts` CLI and no Hugging Face account needed.
 
 ```sh
-just bootstrap   # the model (~99 MiB) plus all 37 English voices (~9 MiB), once
-just cache       # what the extension can see: the model snapshot it will load, and the voices ready
+just fetch-model-release   # the model (~99 MiB) from this project's GitHub Release, checksum-verified
+just cache                 # what the extension can see: the model snapshot it loads, and the voices ready
 ```
 
-Or in individual steps. `just fetch-model` fetches the model and one voice in a single run (`just fetch-model
-VOICE=Aria` chooses the voice). `just fetch-voices` fills the rest of the English catalog and skips
-whatever is already cached, so re-running it is also the coverage check: it prints
-`fetched/skipped/failed` counts. Both are thin wrappers over `dev/prefetch-en-voices.sh` and the
-`ptts` CLI, so `ptts --voice Miles "warm up"` does the first half by hand too.
+That installs the model with its default voice, which is enough to speak. To choose among named English
+voices, run `just fetch-voices` (about 10 MiB for all 42); it skips what is already cached, so re-running
+it doubles as a coverage check (it prints `fetched/skipped/failed`). It drives the upstream `ptts` CLI,
+so run `just fetch-ptts` first if you have none.
+
+**Fallback — the model straight from Hugging Face.** The [`ptts` CLI](https://github.com/gradium-ai/xn-ptts/releases)
+can warm the cache from the [`gradium/phonon-31m-en`](https://huggingface.co/gradium/phonon-31m-en) repo
+instead: `just fetch-model` (model plus one voice, `VOICE=Aria` chooses it) or `just bootstrap` (model
+plus the whole English catalog), each driving `ptts`. `just fetch-ptts` downloads the CLI version this
+artifact is built against; the [official releases](https://github.com/gradium-ai/xn-ptts/releases) have
+every other one.
 
 You can listen to individual voices [here](https://huggingface.co/gradium/phonon-voices).
 
-If you skip this step, `/tts` warns you: it reports the missing snapshot, the
-path it looked under, and `just fetch-model` as the fix — and it never reaches for the network.
+If you skip this step, `/tts` warns you: it reports the missing snapshot and the
+path it looked under, and names a fetch recipe as the fix — and it never reaches for the network.
 
 The extension loads a fixed revision of the model, so a cache holding only some other revision — one an
 older `ptts` fetch brought — still speaks, and tells you on stderr which revision it loaded. `just cache`
@@ -290,7 +296,6 @@ just build      # cargo build --release   ->  target/release/zot-speaks
 just test       # the test suite
 just smoke      # streaming smoke test: prints time-to-first-sound
 just lint       # cargo clippy
-just run CMD="/tts hello"   # one command against the built binary
 ```
 
 `just` is a thin wrapper: every build recipe is the cargo command it names, so you can run those

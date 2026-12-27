@@ -52,8 +52,15 @@ impl Out {
     }
 
     pub fn notify(&self, level: &str, message: &str) {
-        self.send(&json!({"type": "notify", "level": level, "message": message}));
+        self.send(&notify_frame(level, message));
     }
+}
+
+/// The one spelling of a `notify` frame, for the writer that sends it and for a decision that
+/// returns it without writing (`Out::notify` and `tts_actions`). Same shape as `render_panel`, and
+/// for the same reason: `json!` has no merge or spread form (ADR-0049, decision 4).
+fn notify_frame(level: &str, message: &str) -> Value {
+    json!({"type": "notify", "level": level, "message": message})
 }
 
 /// One frame the host sent us, already read. A variant carries what this extension acts on; a field it
@@ -86,12 +93,6 @@ pub enum PanelIn {
     Resize { width: u64 },
     Key { key: String, text: String },
     Close,
-}
-
-impl From<PanelIn> for Inbound {
-    fn from(frame: PanelIn) -> Self {
-        Inbound::Panel(frame)
-    }
 }
 
 /// What a decision asks the run loop to do. `Frame` is spelled by whoever decided it — the panel module
@@ -160,10 +161,9 @@ fn ours(frame: &Value) -> Option<()> {
 
 /// What every frame means: the frames to write, and the requests for the speaking thread, in the order
 /// they should leave. Nothing here writes to the host or to the queue; `main.rs` does that from what
-/// this returns. A panel frame is a frame, so the panel's units below hand theirs in without naming the
-/// variant.
-pub fn dispatch(frame: impl Into<Inbound>, state: &mut Session) -> Vec<Action> {
-    match frame.into() {
+/// this returns.
+pub fn dispatch(frame: Inbound, state: &mut Session) -> Vec<Action> {
+    match frame {
         Inbound::HelloAck {
             data_dir,
             extension_dir,
@@ -246,13 +246,12 @@ fn hello_actions(
     if let Some(fault) = state.store.fault() {
         crate::log_settings_fault(fault);
     }
-    state.panel.set_fault(state.store.sentence());
     // Seed a concrete voice so the picker and `/tts` show one that exists locally.
     let mut seeded = false;
     if loaded.voice.is_empty()
-        && let Some(first) = state.available.first()
+        && let Some(first) = state.seed_voice.clone()
     {
-        loaded.voice = first.name.clone();
+        loaded.voice = first;
         seeded = true;
     }
     *state.settings.lock().unwrap() = loaded.clone();
@@ -357,10 +356,10 @@ fn commit(state: &mut Session) {
 fn preview_actions(state: &mut Session, preview: Preview) -> Vec<Action> {
     let base = state.settings.lock().unwrap().clone();
     match preview {
-        Preview::Voice { voice, text } => audition(text, voice, base),
+        Preview::Voice { voice, text } => vec![Action::Enqueue(audition(text, voice, base))],
         Preview::LastMessage { voice } => {
             let newest = state.messages.lock().unwrap().newest.clone();
-            audition(newest, voice, base)
+            vec![Action::Enqueue(audition(newest, voice, base))]
         }
         Preview::Explain { voice, text } => {
             // Only the voice travels with a repeated line: the speaking thread reads the rest of the
@@ -374,14 +373,14 @@ fn preview_actions(state: &mut Session, preview: Preview) -> Vec<Action> {
 
 /// An audition changes only the voice; volume and temperature stay as the settings hold them. Nothing
 /// to audition still has to leave the panel quiet.
-fn audition(text: String, voice: String, base: Settings) -> Vec<Action> {
+fn audition(text: String, voice: String, base: Settings) -> Request {
     if text.trim().is_empty() {
-        return vec![Action::Enqueue(Request::Stop)];
+        return Request::Stop;
     }
-    vec![Action::Enqueue(Request::Play {
+    Request::Play {
         text,
         settings: Settings { voice, ..base },
-    })]
+    }
 }
 
 /// What a slash command means. `/tts` and `/tts stop` answer with the command's own response and the
@@ -447,15 +446,11 @@ fn tts_actions(id: &str, args: &str, state: &mut Session) -> Vec<Action> {
     }
 
     // Snapshot the current settings so a `/tts` honours the latest panel edits. The note about what is
-    // about to happen is spelled out here rather than sent through `Out::notify`, because a decision
-    // returns values and writes nothing itself.
+    // about to happen is a returned frame rather than a written one, because a decision returns values
+    // and writes nothing itself.
     let snapshot = state.settings.lock().unwrap().clone();
     vec![
-        Action::Frame(json!({
-            "type": "notify",
-            "level": "info",
-            "message": format!("synthesizing {src}…")
-        })),
+        Action::Frame(notify_frame("info", &format!("synthesizing {src}…"))),
         // Reply immediately; audio is streamed on the speaking thread.
         Action::Frame(json!({"type": "command_response", "id": id, "action": "noop"})),
         Action::Enqueue(Request::Play {
@@ -516,10 +511,8 @@ mod tests {
     fn voice(name: &str, ready: bool) -> VoiceInfo {
         VoiceInfo {
             name: name.to_string(),
-            id: name.to_lowercase(),
             path: PathBuf::from(name),
             available: ready,
-            language: Some("en".to_string()),
             locale: Some("en-US".to_string()),
             gender: None,
             age: None,
@@ -547,7 +540,7 @@ mod tests {
         let settings = Arc::new(Mutex::new(Settings::default()));
         let mut messages = Messages::default();
         messages.record("sess", newest);
-        let mut store = SettingsStore::new();
+        let mut store = SettingsStore::default();
         if let Some(label) = label {
             store.bind(&scratch(label));
         }
@@ -559,7 +552,7 @@ mod tests {
             messages: Arc::new(Mutex::new(messages)),
             project: PathBuf::from("/proj"),
             playing: Arc::new(AtomicBool::new(false)),
-            available: vec![voice("Maeve", true)],
+            seed_voice: Some("Maeve".to_string()),
         }
     }
 
@@ -611,6 +604,22 @@ mod tests {
             name: name.to_string(),
             args: args.to_string(),
         }
+    }
+
+    /// A key off the panel, with the text field only a printable key fills.
+    fn panel_key(key: &str, typed: &str) -> Inbound {
+        Inbound::Panel(PanelIn::Key {
+            key: key.to_string(),
+            text: typed.to_string(),
+        })
+    }
+
+    fn resize(columns: u64) -> Inbound {
+        Inbound::Panel(PanelIn::Resize { width: columns })
+    }
+
+    fn host_close() -> Inbound {
+        Inbound::Panel(PanelIn::Close)
     }
 
     #[test]
@@ -672,13 +681,13 @@ mod tests {
     fn a_resize_with_no_panel_open_answers_nothing() {
         let mut state = session(Some("resize-closed"), "");
         state.panel_open = false;
-        assert!(dispatch(PanelIn::Resize { width: 40 }, &mut state).is_empty());
+        assert!(dispatch(resize(40), &mut state).is_empty());
     }
 
     #[test]
     fn a_resize_while_open_answers_one_repaint() {
         let mut state = session(Some("resize-open"), "");
-        let actions = dispatch(PanelIn::Resize { width: 40 }, &mut state);
+        let actions = dispatch(resize(40), &mut state);
         assert_eq!(actions.len(), 1);
         assert_eq!(frame_type(&actions[0]), "panel_render");
     }
@@ -687,29 +696,14 @@ mod tests {
     fn a_key_with_nothing_open_answers_nothing() {
         let mut state = session(Some("key-closed"), "");
         state.panel_open = false;
-        assert!(
-            dispatch(
-                PanelIn::Key {
-                    key: "enter".into(),
-                    text: String::new()
-                },
-                &mut state
-            )
-            .is_empty()
-        );
+        assert!(dispatch(panel_key("enter", ""), &mut state).is_empty());
     }
 
     /// Backing out of the panel cuts off an audition and tells the host the panel is gone.
     #[test]
     fn closing_the_panel_cuts_the_audio_and_names_the_panel() {
         let mut state = session(Some("key-esc"), "");
-        let actions = dispatch(
-            PanelIn::Key {
-                key: "esc".into(),
-                text: String::new(),
-            },
-            &mut state,
-        );
+        let actions = dispatch(panel_key("esc", ""), &mut state);
         assert!(!state.panel_open, "the panel is closed now");
         assert!(matches!(actions[0], Action::Enqueue(Request::Stop)));
         assert_eq!(frame_type(&actions[1]), "panel_close");
@@ -719,7 +713,7 @@ mod tests {
     #[test]
     fn the_host_closing_the_panel_asks_for_quiet_only() {
         let mut state = session(Some("host-close"), "");
-        let actions = dispatch(PanelIn::Close, &mut state);
+        let actions = dispatch(host_close(), &mut state);
         assert_eq!(actions.len(), 1);
         assert!(matches!(actions[0], Action::Enqueue(Request::Stop)));
         assert!(!state.panel_open);
@@ -730,20 +724,8 @@ mod tests {
     #[test]
     fn an_edit_is_live_in_the_run_and_written_when_the_file_is_open() {
         let mut state = session(Some("edit-written"), "");
-        dispatch(
-            PanelIn::Key {
-                key: "up".into(),
-                text: String::new(),
-            },
-            &mut state,
-        );
-        let actions = dispatch(
-            PanelIn::Key {
-                key: "right".into(),
-                text: String::new(),
-            },
-            &mut state,
-        );
+        dispatch(panel_key("up", ""), &mut state);
+        let actions = dispatch(panel_key("right", ""), &mut state);
         assert_eq!(actions.len(), 1);
         assert_eq!(frame_type(&actions[0]), "panel_render");
         assert!(
@@ -766,20 +748,8 @@ mod tests {
     #[test]
     fn an_edit_survives_a_run_that_cannot_write() {
         let mut state = session(None, "");
-        dispatch(
-            PanelIn::Key {
-                key: "up".into(),
-                text: String::new(),
-            },
-            &mut state,
-        );
-        let actions = dispatch(
-            PanelIn::Key {
-                key: "right".into(),
-                text: String::new(),
-            },
-            &mut state,
-        );
+        dispatch(panel_key("up", ""), &mut state);
+        let actions = dispatch(panel_key("right", ""), &mut state);
         assert_eq!(actions.len(), 1);
         assert_eq!(frame_type(&actions[0]), "panel_render");
         assert!(
@@ -808,13 +778,7 @@ mod tests {
     #[test]
     fn auditioning_the_last_message_uses_the_cache() {
         let mut state = session(Some("audition"), "what the agent last said");
-        let actions = dispatch(
-            PanelIn::Key {
-                key: "rune".into(),
-                text: "s".into(),
-            },
-            &mut state,
-        );
+        let actions = dispatch(panel_key("rune", "s"), &mut state);
         match &actions[1] {
             Action::Enqueue(Request::Play { text, settings }) => {
                 assert_eq!(text, "what the agent last said");
@@ -828,13 +792,7 @@ mod tests {
     #[test]
     fn an_empty_cache_leaves_the_panel_quiet() {
         let mut state = session(Some("audition-empty"), "");
-        let actions = dispatch(
-            PanelIn::Key {
-                key: "rune".into(),
-                text: "s".into(),
-            },
-            &mut state,
-        );
+        let actions = dispatch(panel_key("rune", "s"), &mut state);
         assert!(matches!(actions[1], Action::Enqueue(Request::Stop)));
     }
 

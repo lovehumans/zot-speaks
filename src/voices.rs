@@ -21,13 +21,8 @@ const CATALOG_FILE: &str = "voices.jsonl";
 #[derive(Clone, Debug)]
 pub struct VoiceInfo {
     pub name: String,
-    pub id: String,
     pub path: PathBuf,
     pub available: bool,
-    // Retained from the catalog for completeness (the picker shows `locale`, which already encodes
-    // the language). Language filtering happens during `catalog`, so this field is informational.
-    #[allow(dead_code)]
-    pub language: Option<String>,
     pub locale: Option<String>,
     pub gender: Option<String>,
     pub age: Option<String>,
@@ -94,22 +89,21 @@ pub fn catalog(hub: &Path, model_language: &str) -> Vec<VoiceInfo> {
                 .to_string();
             let voice = VoiceInfo {
                 name: name.to_string(),
-                id: id.clone(),
                 path,
                 available,
-                language,
                 locale: field(&object, "locale"),
                 gender: field(&object, "gender"),
                 age: field(&object, "age"),
                 description: field(&object, "description"),
             };
-            // Dedupe by voice id, preferring a snapshot where the file is present.
-            if let Some(existing) = found.get_mut(&voice.id) {
+            // Dedupe by voice id, preferring a snapshot where the file is present. The id is the
+            // local it was read into, so it never has to travel inside the record.
+            if let Some(existing) = found.get_mut(&id) {
                 if !existing.available {
                     *existing = voice;
                 }
             } else {
-                found.insert(voice.id.clone(), voice);
+                found.insert(id, voice);
             }
         }
     }
@@ -119,15 +113,16 @@ pub fn catalog(hub: &Path, model_language: &str) -> Vec<VoiceInfo> {
     voices
 }
 
-/// Register every locally-present catalog voice under its human name. Returns the names that
-/// registered, in catalog order.
-pub fn register(tts: &mut Synth, voices: &[VoiceInfo]) -> Vec<String> {
-    let mut registered = Vec::new();
+/// Register every locally-present catalog voice under its human name. Returns how many
+/// registered; the names themselves are already in `Synth::voices()`, which is what the startup
+/// line prints.
+pub fn register(tts: &mut Synth, voices: &[VoiceInfo]) -> usize {
+    let mut registered = 0;
     for voice in voices.iter().filter(|v| v.available) {
         // `add_voice_file`'s path argument is `&std::path::Path` (ptts aliases it internally as
         // `FsPath`); a `&PathBuf` coerces to it directly.
         match tts.add_voice_file(&voice.name, &voice.path) {
-            Ok(()) => registered.push(voice.name.clone()),
+            Ok(()) => registered += 1,
             Err(e) => eprintln!("zot-speaks: could not register voice {}: {e}", voice.name),
         }
     }

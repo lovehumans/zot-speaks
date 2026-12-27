@@ -42,15 +42,17 @@ extension does and how to run it, see [../README.md](../README.md).
   speak it — auto speak, `/tts`, `/tts <text>`, a panel audition — and an utterance with nothing
   speakable left in it is never handed to the pipeline at all (ADR-0047). The filter is small because
   `ptts`'s own `preprocess::normalize_text` does the rest: braces, square brackets, `*`, list bullets,
-  arrows and emoji arrive as whitespace, `(` `)` `;` arrive as a comma, while a `#` that is not a
-  heading marker, a `>` and a single hyphen arrive verbatim.
+  arrows and emoji arrive as whitespace, and so do two or more hyphens in a row; `(` `)` `;` arrive as
+  a comma mid-text and are dropped at the end, so the text ends on its last word; a `#` before a
+  number reads as the word number, while a `>` and a single hyphen arrive verbatim.
   Both halves are printed by
   `cargo run --release --example spoken_text_probe`: the block ` ```rust let x = foo(bar); ``` ` reaches
   the tokenizer as `'''rust let x equals foo, bar, '''` unfiltered and as nothing after the filter, a
   markdown table arrives carrying its pipes, `## The gates` arrives as itself and as "The gates." after the
   filter, "Run the formatter over all targets with the provided command `cargo fmt --all -- --check`."
-  arrives with the flag quoted and arrives as "Run the formatter over all targets with the provided
-  command.", the heading `## Run the formatter (`cargo fmt`)` arrives as `Run the formatter.` and the
+  arrives as 'cargo fmt all check' with the flag's double hyphens dropped, and arrives as "Run the
+  formatter over all targets with the provided command." after the filter, the heading
+  `## Run the formatter (`cargo fmt`)` arrives as `Run the formatter.` and the
   quoted line `> The owner wrote this` arrives with its `>` and arrives as "Quote. The owner wrote this",
   and `Today it goes to stderr in three sentences, and stdout carries the answer.` arrives carrying both
   names and arrives as "Today it goes to standard error in three sentences, and standard output carries the
@@ -293,7 +295,10 @@ manifest and travels with the directory.
   drawn when the extension starts — so the same sentence spoken twice is two takes, and the line the
   Temperature row repeats while you hold the arrow really does change as you step it. Setting
   `ZOT_SPEAKS_SEED=<n>` pins that base, which replays a run's utterances in order; at temperature `0`
-  there is no noise for the seed to vary, so repeats there are identical by design.
+  there is no noise for the seed to vary, so repeats there are identical by design. A pinned base also
+  decodes each frame on the generating thread (ptts's `inline_decode`), so a replay is bit-for-bit
+  identical rather than merely close — at some speed, since decoding no longer overlaps sampling; an
+  unpinned run leaves that overlap on.
 
   So temperature is neither loudness nor speed — it is the knob for "say that again
   differently", not for "say it louder". The panel clamps it to `0.0`–`1.0`, which keeps the
@@ -403,16 +408,17 @@ This is a deliberate design choice, not an accident:
 Model and voice snapshots are looked up under the first of:
 
 1. `$HF_HUB_CACHE`
-2. `$HF_HOME/hub`
-3. `$XDG_CACHE_HOME/huggingface/hub`
-4. `$HOME/.cache/huggingface/hub`
+2. `$HUGGINGFACE_HUB_CACHE`
+3. `$HF_HOME/hub`
+4. `$XDG_CACHE_HOME/huggingface/hub`
+5. `$HOME/.cache/huggingface/hub`
 
 ### Which model snapshot, when the cache holds several
 
 One model can have two snapshots in one cache: a cache warm fetches the revision the `ptts` release
 running it names as its default, and another release names another. The extension does not leave the
 choice to a directory listing. It loads the revision named in `src/tts.rs` as `MODEL_REVISION`, today
-`92741c5b…`, which is what `ptts` 0.8.0 and `just fetch-model` fetch. A cache holding some other
+`92741c5b…`, which is what `ptts` 0.10.1 and `just fetch-model` fetch. A cache holding some other
 snapshot and not that one still speaks — it uses what it has, the same one on every run, and says once
 on stderr what it loaded:
 
@@ -470,9 +476,10 @@ Two filters decide what is offered:
 ## Tuning the inference
 
 **`ZOT_TTS_THREADS=<n>`** sets how many worker threads inference may use. It is asked of `xn`, the
-crate `ptts` computes through: `xn::set_num_threads` stores the width, `xn` builds its own worker
-pool at that width the first time it is used (`xn-0.2.15/src/threadpool.rs:153`), and a run that never
-asked gets `RAYON_NUM_THREADS` or the processor's logical count instead (`xn-0.2.15/src/utils.rs:17-27`).
+crate `ptts` computes through: `xn::set_num_threads` stores the width, and `xn` builds its own worker
+pool at that width the first time it is used. A run that never asked falls back to
+`RAYON_NUM_THREADS`, or to the processor's logical count; ADR-0052 is the dated record of which
+revision of `xn` that was read from, and of the file and line in it.
 That fixing is why the pin is read once, on the thread that starts the load, and asked there before any
 inference happens rather than per request.
 

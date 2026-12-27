@@ -49,15 +49,23 @@ fn main() {
         // The other dash a writer reaches for, which this rule never covers: an em dash is dropped even
         // when both ends are plain digits, so the same year range written with one loses the reading.
         "The release covers 2024—25.",
+        // The readings `ptts` 0.10.1 added (upstream pull requests 482 and 487): dates, times, ratios,
+        // versions, issue numbers, dash codes and long digit runs. Run on 0.8.0 and 0.10.1, these are
+        // the before and after of that change.
+        "The snapshot dates from 2026-12-01.",
+        "The meeting is at 9:00 am and the log stops at 18:00.",
+        "The screen is 16:9.",
+        "The library is v2.4.",
+        "See #15 for the fix.",
+        "Order INV-00928 has id 48213907.",
+        "It takes 3-5 days.",
+        // Two hyphens typed as a dash are dropped like an em dash on 0.10.1 (upstream pull request
+        // 489); on 0.8.0 they reached the model as written.
+        "Wait -- then go.",
+        // A trailing `;` or `:` is dropped on 0.10.1, so the text ends on its last word (the 0.8.3
+        // fix, upstream pull request 432); on 0.8.0 the trailing one arrived as a comma.
+        "The list ends here; the note ends here:",
     ];
-    // Arguments, when given, are probed instead of the pinned list: the same sentences can be run
-    // against two builds of the library without editing this file.
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let cases: Vec<&str> = if args.is_empty() {
-        cases.to_vec()
-    } else {
-        args.iter().map(String::as_str).collect()
-    };
     for case in cases {
         let spoken = spoken_text(case);
         println!(

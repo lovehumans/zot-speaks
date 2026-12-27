@@ -73,8 +73,8 @@ identifier belongs in a fenced block, which is silent.
 A number written for a machine is written for the eye, and a voice reads it as
 digits. Measured in `cargo run --release --example spoken_text_probe`:
 `7 458 792 bytes` reaches the model as "seven, four five eight, seven nine two
-bytes", the same digits as `7458792 bytes` reach it as "7 million 458 thousand
-792 bytes", and `16:52:06` arrives unchanged.
+bytes", the same digits as `7458792 bytes` reach it as "seven four five eight
+seven nine two bytes", and `16:52:06` reads as "16 52 oh 6".
 
 So rewrite the sentence until the figure is no longer what it says. "I checked
 the timestamp and the size of the running install, and it carries the new rule"

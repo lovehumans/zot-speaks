@@ -115,9 +115,9 @@ struct Session {
     project: PathBuf,
     /// What the speaking thread believes it is doing, read by `/tts stop` to say what it cut off.
     playing: Arc<AtomicBool>,
-    /// The voices whose reference audio is on this machine, in catalog order. The handshake seeds the
-    /// voice setting with the first of them; the panel and `/tts` work from the settings, not this list.
-    available: Vec<VoiceInfo>,
+    /// The first voice this machine can speak, in catalog order, or none at all. The handshake seeds
+    /// the voice setting with it; the panel and `/tts` work from the settings, not from this.
+    seed_voice: Option<String>,
 }
 
 /// Perform what a decision returned: write the frames, queue the requests. The only place the run loop
@@ -153,7 +153,7 @@ fn main() {
     // Only voices this model can speak are offered or registered. The full language-filtered
     // catalog (available and not) drives the picker; registration picks out the local ones.
     let catalog = voices::catalog(&plan.hub, tts::MODEL_LANGUAGE);
-    let available: Vec<VoiceInfo> = catalog.iter().filter(|v| v.available).cloned().collect();
+    let seed_voice = catalog.iter().find(|v| v.available).map(|v| v.name.clone());
 
     let settings = Arc::new(Mutex::new(Settings::default()));
 
@@ -174,12 +174,12 @@ fn main() {
     let mut session = Session {
         panel: SettingsPanel::new(catalog.clone()),
         panel_open: false,
-        store: settings::SettingsStore::new(),
+        store: settings::SettingsStore::default(),
         settings: settings.clone(),
         messages: messages.clone(),
         project: PathBuf::from("."),
         playing: playing.clone(),
-        available,
+        seed_voice,
     };
 
     out.send(&json!({

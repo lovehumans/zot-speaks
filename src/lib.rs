@@ -13,7 +13,7 @@
 //! Nothing here reaches the network. `ptts` is built without its `hub` feature, and every model and
 //! voice is resolved from the Hugging Face cache read-only.
 
-pub mod cache;
+pub(crate) mod cache;
 pub mod queue;
 pub mod settings;
 pub mod sink;

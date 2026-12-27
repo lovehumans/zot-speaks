@@ -51,7 +51,9 @@ pub struct Speed(u8);
 pub const DEFAULT_SPEED: Speed = Speed(10);
 pub const SPEED_MIN: Speed = Speed(5);
 pub const SPEED_MAX: Speed = Speed(20);
-/// What one panel arrow does to the Speed row.
+/// What one panel arrow does to the Speed row: one rung of the ladder, which is `0.1x`. It is one
+/// because the ladder is counted in tenths, and it is named because ADR-0012 rules that rung; folded
+/// into `Speed::stepped` it would leave a multiply by one with no reason attached to it.
 pub const SPEED_STEP: u8 = 1;
 /// The ladder is counted in tenths, so this is how many rungs make one whole turn (`1.0x` is 10).
 const TENTHS_PER_UNIT: f64 = 10.0;
@@ -235,8 +237,8 @@ impl Settings {
     /// Store `state` as the smallest thing that means it: `everywhere` is the default with this
     /// project following it, `here` is this project alone, `off` switches the default off too.
     /// The three states are the whole storage, so cycling can never leave a fourth combination
-    /// behind that the row cannot show.
-    pub fn set_auto_speak_state(&mut self, project: &Path, state: AutoSpeak) {
+    /// behind that the row cannot show. Only `cycle_auto_speak` and this module's tests reach it.
+    fn set_auto_speak_state(&mut self, project: &Path, state: AutoSpeak) {
         let key = project_key(project);
         match state {
             AutoSpeak::Off => {
@@ -416,7 +418,7 @@ fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
 }
 
 /// A settings problem the user has to be told about, and the words that say it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum SettingsFault {
     /// The file is there but cannot be used: the read failed or its contents did not parse. The
     /// reason stays with the fault so the extension log can carry it.
@@ -456,10 +458,6 @@ pub struct SettingsStore {
 }
 
 impl SettingsStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// The handshake named the directory the file belongs in.
     pub fn bind(&mut self, dir: &Path) {
         self.dir = Some(dir.to_path_buf());
@@ -980,7 +978,7 @@ mod tests {
             auto_speak: true,
             ..Settings::default()
         };
-        let mut store = SettingsStore::new();
+        let mut store = SettingsStore::default();
         store.bind(dir);
         store.write(&settings).unwrap();
         assert!(
@@ -999,7 +997,7 @@ mod tests {
     fn a_missing_file_is_the_first_run_and_not_a_fault() {
         let path = scratch("store-missing-file");
         std::fs::remove_file(&path).ok();
-        let mut store = SettingsStore::new();
+        let mut store = SettingsStore::default();
         store.bind(path.parent().unwrap());
         assert_eq!(store.read(), Settings::default());
         assert!(
@@ -1013,7 +1011,7 @@ mod tests {
     fn a_damaged_file_is_a_fault_that_names_why() {
         let path = scratch("store-damaged");
         std::fs::write(&path, r#"{"voice": "Maeve","#).unwrap();
-        let mut store = SettingsStore::new();
+        let mut store = SettingsStore::default();
         store.bind(path.parent().unwrap());
         assert_eq!(store.read(), Settings::default(), "defaults still speak");
         match store.fault() {
@@ -1034,7 +1032,7 @@ mod tests {
     fn a_write_that_cannot_land_is_a_fault() {
         let blocked = scratch("store-blocked-write");
         std::fs::create_dir_all(&blocked).unwrap();
-        let mut store = SettingsStore::new();
+        let mut store = SettingsStore::default();
         store.bind(blocked.parent().unwrap());
         let written = store.write(&Settings::default());
         match written {
@@ -1054,7 +1052,7 @@ mod tests {
         let blocked = scratch("store-healed-write");
         std::fs::remove_file(&blocked).ok(); // a previous run may have left the file it saved
         std::fs::create_dir_all(&blocked).unwrap();
-        let mut store = SettingsStore::new();
+        let mut store = SettingsStore::default();
         store.bind(blocked.parent().unwrap());
         assert!(store.write(&Settings::default()).is_err());
         std::fs::remove_dir(&blocked).unwrap(); // the path is a file's place again
@@ -1071,7 +1069,7 @@ mod tests {
     fn a_fault_that_outlives_the_run_outranks_a_failed_write() {
         let blocked = scratch("store-both-faults");
         std::fs::create_dir_all(&blocked).unwrap();
-        let mut store = SettingsStore::new();
+        let mut store = SettingsStore::default();
         store.bind(blocked.parent().unwrap());
         store.read(); // a directory where the file belongs: the read failed
         store.write(&Settings::default()).unwrap_err();
@@ -1085,7 +1083,7 @@ mod tests {
     /// Before the handshake there is no file to read or write, and the store says so.
     #[test]
     fn a_store_with_no_directory_reports_no_directory() {
-        let mut store = SettingsStore::new();
+        let mut store = SettingsStore::default();
         assert_eq!(store.read(), Settings::default());
         let write = store.write(&Settings {
             voice: "Maeve".to_string(),

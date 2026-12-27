@@ -6,6 +6,16 @@ published CI feeds that section to `gh release create --notes-file`. A Release's
 afterwards; a published tag cannot — which is why the notes live in a tracked file instead of in the
 tag message.
 
+## v1.12.1 — Easier install; 5 new voices; Numbers, dates and codes read as words
+
+- **Fetch the model without the command line tool.** `just fetch-model-release` downloads the Phonon model weights from this project's GitHub Release, checks their checksum, and caches them — no `ptts` install, no Hugging Face, no inference. The weights are Gradium's `phonon-31m-en`, unmodified and Apache-2.0. The existing `just bootstrap` still works; this is just an easier first step for a build-and-run install.
+- **Dates, times and versions are spoken as people say them.** The synthesis library is ptts 0.10.1 (it was 0.8.0). An ISO date like `2026-12-01` reads as "the 1st of December 2026", a time like `9:00 am` as "9 am" and `18:00` as "18 hundred", a ratio like `16:9` as "16 to 9", a version like `v2.4` as "V 2 point 4", and an issue number like `#15` as "number 15". A range written with a hyphen, `3-5 days`, reads as "3 to 5 days".
+- **Long digit runs read digit by digit.** An ungrouped run of seven or more digits, like an order id `48213907`, is now read one digit at a time instead of as "48 million 213 thousand 907".
+- **A typed double hyphen is a dash, not text.** `--` in prose is now dropped like an em dash, instead of reaching the model as two hyphens.
+- **An utterance ends on its last word.** A text ending in `)`, `;` or `:` used to reach the model ending on a comma, which could let the voice run on past the end. The trailing mark is now dropped, so the text ends on its last word.
+- **A pinned seed replays bit for bit.** Setting `ZOT_SPEAKS_SEED=<n>` already fixed the noise a session starts from; now it also decodes each frame on the generating thread, so a replayed utterance is identical sample for sample, not merely close. This costs some speed on longer utterances, since decoding no longer overlaps sampling, so it happens only when the seed is pinned; a normal session is unchanged.
+- **Five new English voices — re-bootstrap to get them.** The voice catalog the library pins now holds 42 English voices: Brooklyn, Marlowe, Reuben, Sterling and Tilly join the 37. They are new speaker embeddings in the voice catalog, not a change to the model. An existing install keeps the voices its cache already holds and will not show the new ones by itself: fetch the new command line tool (`just fetch-ptts`), then run the bootstrap again (`just bootstrap`) to download them. Nothing to configure: inference is still CPU-only, and no setting moved.
+
 ## v1.12.0 — Flexible panel width, surfacing errors, phonemization glossary, cleaner audio
 
 - **The settings panel follows your terminal width.** requires zot 0.4.91.

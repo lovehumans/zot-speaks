@@ -17,7 +17,7 @@ use crate::voices::{self, VoiceInfo};
 
 const MODEL_REPO: &str = "gradium/phonon-31m-en";
 
-/// The model revision this artifact loads: `ptts` 0.8.0's own default, and the one `just fetch-model`
+/// The model revision this artifact loads: `ptts` 0.10.1's own default, and the one `just fetch-model`
 /// downloads. The figures published before 1.10.1 were measured against the revision ptts 0.4.0 pinned
 /// (`8c64b55e…`), so the level and timing tables carry the revision they were taken from — see
 /// `docs/Quantization.md`.
@@ -87,9 +87,9 @@ pub fn load_synth(catalog: &[VoiceInfo], plan: &LoadPlan) -> Result<Synth, Strin
     let hub = plan.hub.as_path();
     let picked = local_snapshot(hub).ok_or_else(|| {
         format!(
-            "Phonon 31m-en snapshot not found under {}; bootstrap once: `just fetch-model` \
-             (needs the ptts CLI), or by hand `ptts --voice Miles \"warm up\"` / \
-             `huggingface-cli download {MODEL_REPO}`",
+            "Phonon 31m-en snapshot not found under {}; cache it once: `just fetch-model-release` \
+             (this project's GitHub Release, no CLI, no Hugging Face), or with the ptts CLI \
+             `just bootstrap` / `ptts --voice Miles \"warm up\"` to fetch from Hugging Face",
             cache::repo_dir(hub, MODEL_REPO).display()
         )
     })?;
@@ -114,15 +114,24 @@ pub fn load_synth(catalog: &[VoiceInfo], plan: &LoadPlan) -> Result<Synth, Strin
     let mut synth = checkpoint
         .builder(Lang::En)
         .device(DeviceKind::Cpu)
+        // A pinned seed asked to be reproduced: decode each frame on the generating thread so the
+        // take replays bit for bit (ptts 0.10.1). Off otherwise, since inline decode costs speed.
+        .inline_decode(plan.seeds.pinned())
         .build()
         .map_err(|e| e.to_string())?;
+
+    if plan.seeds.pinned() {
+        eprintln!(
+            "zot-speaks: {SEED_ENV} pinned; decoding inline so a seeded run replays bit for bit"
+        );
+    }
 
     checkpoint.register_voices(&mut synth); // any voices baked beside the model
     let added = voices::register(&mut synth, catalog);
     eprintln!(
         "zot-speaks: voices available: {} ({} from catalog)",
         synth.voices().join(", "),
-        added.len()
+        added
     );
     Ok(synth)
 }
@@ -215,6 +224,9 @@ pub const THREADS_ENV: &str = "ZOT_TTS_THREADS";
 pub struct SeedPlan {
     base: u64,
     drawn: AtomicU64,
+    /// True when `ZOT_SPEAKS_SEED` named a number: the run asked to be reproduced, so `load_synth`
+    /// decodes inline and a pinned seed replays bit for bit (ptts 0.10.1's `inline_decode`).
+    pinned: bool,
 }
 
 impl SeedPlan {
@@ -222,29 +234,12 @@ impl SeedPlan {
     /// from the clock. A value that does not parse is reported and ignored — the reason to set it is
     /// reproducibility, and the usual reason it fails is a typo.
     pub fn from_env() -> Self {
-        let raw = std::env::var(SEED_ENV).ok();
-        if let Some(raw) = &raw
-            && parse_seed_base(raw).is_none()
-        {
-            eprintln!(
-                "zot-speaks: {SEED_ENV}={raw:?} is not a number; speaking from a fresh seed base \
-                 instead (it wants e.g. {SEED_ENV}=42)"
-            );
-        }
-        Self::with_base(
-            raw.as_deref()
-                .and_then(parse_seed_base)
-                .unwrap_or_else(clock_base),
-        )
+        seed_plan_for(std::env::var(SEED_ENV).ok())
     }
 
-    /// A plan whose first seed is `base`: the sequence held still, for tests and for anyone who wants
-    /// to reproduce a run.
-    pub fn with_base(base: u64) -> Self {
-        Self {
-            base,
-            drawn: AtomicU64::new(0),
-        }
+    /// Whether the base came from `ZOT_SPEAKS_SEED` rather than the clock.
+    pub fn pinned(&self) -> bool {
+        self.pinned
     }
 
     /// The seed for the next utterance. Wrapping is left unguarded on purpose: at one utterance per
@@ -270,6 +265,26 @@ fn clock_base() -> u64 {
 /// sequence the user asked to replay.
 fn parse_seed_base(value: &str) -> Option<u64> {
     value.trim().parse::<u64>().ok()
+}
+
+/// The plan for a raw `ZOT_SPEAKS_SEED` value, kept apart from the environment so it can be tested
+/// outright: a number pins the base (and asks for reproducible audio); a value that does not parse is
+/// reported and ignored; nothing set draws a fresh base from the clock.
+fn seed_plan_for(raw: Option<String>) -> SeedPlan {
+    let parsed = raw.as_deref().and_then(parse_seed_base);
+    if let Some(raw) = &raw
+        && parsed.is_none()
+    {
+        eprintln!(
+            "zot-speaks: {SEED_ENV}={raw:?} is not a number; speaking from a fresh seed base \
+             instead (it wants e.g. {SEED_ENV}=42)"
+        );
+    }
+    SeedPlan {
+        base: parsed.unwrap_or_else(clock_base),
+        drawn: AtomicU64::new(0),
+        pinned: parsed.is_some(),
+    }
 }
 
 /// What this run reads out of its environment, decided once before the load thread exists: the cache
@@ -320,12 +335,9 @@ impl LoadPlan {
         }
     }
 
-    /// Put the width where the pool reads it, by asking the crate that owns that pool. `xn` sizes its
-    /// worker pool once, at the first use, from the width `xn::set_num_threads` stored
-    /// (`xn-0.2.15/src/utils.rs:7`, `xn-0.2.15/src/threadpool.rs:153`), and stores `RAYON_NUM_THREADS`
-    /// while it does — the variable `xn` itself falls back to when no such call was ever made
-    /// (`xn-0.2.15/src/utils.rs:17-27`), and what a fork-join fallback runs on
-    /// (`XN_THREADPOOL=0`, `xn-0.2.15/src/threadpool.rs:251-254`).
+    /// Put the width where the pool reads it, by asking the crate that owns that pool: `xn` sizes its
+    /// worker pool once, at the first use, from the width `xn::set_num_threads` stores, and keeps
+    /// `RAYON_NUM_THREADS` as the value it falls back to when no such call was made (ADR-0052).
     ///
     /// Four `std::env::set_var` calls used to sit here, in the one `unsafe` block ADR-0051 named, for
     /// the reason this plan exists at all: `main` applies it on its own thread before the thread that
@@ -875,15 +887,15 @@ mod tests {
     /// from new noise, so the takes differ in the way the setting says they should.
     #[test]
     fn each_utterance_draws_its_own_seed() {
-        let plan = SeedPlan::with_base(7);
+        let plan = seed_plan_for(Some("7".to_string()));
         assert_eq!([plan.next(), plan.next(), plan.next()], [7, 8, 9]);
     }
 
     /// `ZOT_SPEAKS_SEED` is worth having because a run can be replayed: same base, same order.
     #[test]
     fn a_pinned_seed_base_replays_the_same_sequence() {
-        let first = SeedPlan::with_base(42);
-        let again = SeedPlan::with_base(42);
+        let first = seed_plan_for(Some("42".to_string()));
+        let again = seed_plan_for(Some("42".to_string()));
         for expected in 42..46 {
             assert_eq!(first.next(), expected);
             assert_eq!(again.next(), expected);
@@ -893,7 +905,7 @@ mod tests {
     /// Counting past `u64::MAX` is the next seed, not an error.
     #[test]
     fn the_seed_sequence_wraps_instead_of_failing() {
-        let plan = SeedPlan::with_base(u64::MAX);
+        let plan = seed_plan_for(Some(u64::MAX.to_string()));
         assert_eq!(plan.next(), u64::MAX);
         assert_eq!(plan.next(), 0);
     }
@@ -920,6 +932,64 @@ mod tests {
         assert_eq!(parse_seed_base("0"), Some(0));
         for bad in ["", " ", "0.5", "-1", "42x", "0x2a", "18446744073709551616"] {
             assert_eq!(parse_seed_base(bad), None, "{bad:?} is not a seed");
+        }
+    }
+
+    /// The pin decision is what turns inline decode on (`load_synth`): a number pins the base and
+    /// asks for a reproducible take; a typo or nothing set draws a fresh base and leaves decode
+    /// overlapping the sampling. Kept apart from the environment so it is tested outright.
+    #[test]
+    fn a_number_pins_the_base_and_anything_else_does_not() {
+        struct Case {
+            raw: Option<&'static str>,
+            pinned: bool,
+            base: Option<u64>,
+            why: &'static str,
+        }
+        const CASES: &[Case] = &[
+            Case {
+                raw: Some("42"),
+                pinned: true,
+                base: Some(42),
+                why: "a bare number pins",
+            },
+            Case {
+                raw: Some(" 42 "),
+                pinned: true,
+                base: Some(42),
+                why: "blanks around a number still pin",
+            },
+            Case {
+                raw: Some("0"),
+                pinned: true,
+                base: Some(0),
+                why: "zero is a number",
+            },
+            Case {
+                raw: None,
+                pinned: false,
+                base: None,
+                why: "nothing set draws from the clock",
+            },
+            Case {
+                raw: Some("abc"),
+                pinned: false,
+                base: None,
+                why: "a typo is reported and ignored",
+            },
+            Case {
+                raw: Some("-1"),
+                pinned: false,
+                base: None,
+                why: "a negative is not a seed",
+            },
+        ];
+        for case in CASES {
+            let plan = seed_plan_for(case.raw.map(str::to_string));
+            assert_eq!(plan.pinned(), case.pinned, "{}", case.why);
+            if let Some(base) = case.base {
+                assert_eq!(plan.next(), base, "{}", case.why);
+            }
         }
     }
 

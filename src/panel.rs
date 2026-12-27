@@ -186,9 +186,9 @@ impl SettingsPanel {
     }
 
     /// Put the settings fault on the last row, or take it away (`None` while settings are being read
-    /// and written normally). The caller sets it wherever it builds a panel frame, so a row cannot
-    /// go stale and no view can hide a fault by redrawing.
-    pub fn set_fault(&mut self, fault: Option<&'static str>) {
+    /// and written normally). Only the two frame builders below call it, so a row cannot go stale and
+    /// no view can hide a fault by redrawing.
+    fn set_fault(&mut self, fault: Option<&'static str>) {
         self.fault = fault;
     }
 
@@ -310,9 +310,10 @@ impl SettingsPanel {
         // each repaint leaves a row of the previous frame behind the panel. Padded to the cap every
         // row of this frame is held to, a caption is never wrapped either; on a terminal narrower
         // than the name itself the guard below cuts it like any other row. A fault row is short
-        // enough to need no padding, and the same guard cuts it if a future sentence is not.
+        // enough to need no padding, and it is cut before its colour goes on if a future sentence
+        // is not.
         lines.push(match self.fault {
-            Some(fault) => format!("{FAULT_STYLE}{fault}{STYLE_RESET}"),
+            Some(fault) => fault.to_string(),
             None => format!(
                 "{}{IDENTITY_LINE}",
                 " ".repeat(self.width.saturating_sub(IDENTITY_LINE.chars().count()))
@@ -328,9 +329,17 @@ impl SettingsPanel {
         // indented rows, and `footer` is left whole because clipping it would drop a key hint
         // (ADR-0021).
         for line in lines.iter_mut() {
-            if printed_width(line) > self.width {
+            if line.chars().count() > self.width {
                 clip(line, self.width);
             }
+        }
+        // The fault row is the one row this panel colours, and the colour goes on after the guard
+        // above: an escape sequence is not a character the terminal prints, so counting it would cut
+        // the sentence short by the width of its own red. The clipped row is what gets wrapped, not
+        // the sentence as stored.
+        if self.fault.is_some() {
+            let last = lines.last_mut().expect("the row above is always there");
+            *last = format!("{FAULT_STYLE}{last}{STYLE_RESET}");
         }
         lines
     }
@@ -894,57 +903,15 @@ fn wrap_rows(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-/// Overwrite `row` with a version that ends in `…` and never exceeds `width` printed columns, keeping
-/// the row's own colour and closing it after the ellipsis.
+/// Overwrite `row` with a version that ends in `…` and never exceeds `width` characters.
 fn clip(row: &mut String, width: usize) {
-    let style = leading_style(row);
-    let mut cut: String = strip_style(row)
+    let mut cut: String = row
         .trim_end()
         .chars()
         .take(width.saturating_sub(1))
         .collect();
     cut.push('…');
-    *row = if style.is_empty() {
-        cut
-    } else {
-        format!("{style}{cut}{STYLE_RESET}")
-    };
-}
-
-/// Columns a row occupies once the host has applied its styling, which is what `width` measures.
-/// Counting the escape bytes instead would clip a styled row by however many bytes its colour costs.
-fn printed_width(row: &str) -> usize {
-    strip_style(row).chars().count()
-}
-
-/// The row with its CSI SGR sequences taken out: the part a terminal prints.
-fn strip_style(row: &str) -> String {
-    let mut plain = String::with_capacity(row.len());
-    let mut rest = row;
-    while let Some(start) = rest.find("\u{1b}[") {
-        plain.push_str(&rest[..start]);
-        match rest[start..].find('m') {
-            Some(end) => rest = &rest[start + end + 1..],
-            None => {
-                plain.push_str(&rest[start..]);
-                return plain;
-            }
-        }
-    }
-    plain.push_str(rest);
-    plain
-}
-
-/// The colour a row starts with, if it has one. The only styled row we build puts its sequence at the
-/// very front, so a row that starts any other way has nothing to keep.
-fn leading_style(row: &str) -> String {
-    match row.strip_prefix("\u{1b}[") {
-        Some(rest) => match rest.find('m') {
-            Some(end) => format!("\u{1b}[{}", &rest[..=end]),
-            None => String::new(),
-        },
-        None => String::new(),
-    }
+    *row = cut;
 }
 
 /// Mark that a dropped row's text continues past the end of this one, still within `width`.
@@ -967,10 +934,8 @@ mod tests {
     fn voice(name: &str, available: bool) -> VoiceInfo {
         VoiceInfo {
             name: name.to_string(),
-            id: name.to_ascii_lowercase(),
             path: PathBuf::from(format!("voices/{name}.safetensors")),
             available,
-            language: Some("en".to_string()),
             locale: Some("en-us".to_string()),
             gender: Some("female".to_string()),
             age: Some("Adult".to_string()),
@@ -2266,10 +2231,11 @@ mod tests {
         );
     }
 
-    /// The width guard measures columns a terminal prints, not the bytes a colour costs: a 38-character
-    /// sentence in a 20-column panel loses 18 printed characters and keeps its red.
+    /// A fault row is cut to the columns the host reported, and its colour goes on only after the cut:
+    /// a sentence in a 20-column panel ends with the ellipsis at 20 printed characters, with the red
+    /// and the reset around them rather than inside the count.
     #[test]
-    fn the_width_guard_counts_printed_columns_not_escape_bytes() {
+    fn the_fault_row_is_clipped_before_it_is_coloured() {
         let mut panel = SettingsPanel::new(catalog());
         panel.open(&Settings::default());
         panel.set_width(20);
@@ -2281,24 +2247,23 @@ mod tests {
             "{row:?}"
         );
         assert_eq!(
-            printed_width(&row),
+            row.chars().count() - FAULT_STYLE.chars().count() - STYLE_RESET.chars().count(),
             20,
             "the row fits the width the host reported"
         );
     }
 
-    /// Every main row still fits the narrow panel, escaped or not: the guard is one place for the
-    /// whole frame, and a row that wrapped would change the panel's height between repaints.
+    /// Every row of the main view fits the columns the host reported: the guard is one place for the
+    /// whole frame, and a row that wrapped would change the panel's height between repaints. The fault
+    /// row is covered by its own check above, being the only row this panel colours.
     #[test]
     fn a_narrow_panel_clips_every_row_to_the_columns_it_prints() {
         let mut panel = SettingsPanel::new(catalog());
         panel.open(&Settings::default());
         for width in [20usize, 38, 55] {
             panel.set_width(width as u64);
-            panel.set_fault(Some("No settings dir. Check error logs."));
-            let lines = panel.lines();
-            for line in &lines {
-                assert!(printed_width(line) <= width, "width {width}: {line:?}");
+            for line in panel.lines() {
+                assert!(line.chars().count() <= width, "width {width}: {line:?}");
             }
         }
     }
